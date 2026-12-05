@@ -1,0 +1,42 @@
+# Copy to /etc/s3-backup/backup.conf (root-owned, chmod 600).
+# Sourced by s3-backup.sh as bash.
+
+# Folder to back up. The folder itself becomes the top level of the archive.
+SOURCE_DIR="/mnt/vol_share_seblo"
+
+# tar --exclude patterns. Archive entries are named relative to SOURCE_DIR's
+# parent, so they start with the folder name, e.g. "vol_share_seblo/share/x".
+EXCLUDES=(
+  # "vol_share_seblo/share/read-only-archive"   # uploaded once, separately
+  "*/.DS_Store"
+  "*/._*"
+)
+
+# Short label for this machine; part of the S3 key: backups/<HOST_LABEL>/...
+HOST_LABEL="droplet"
+
+# From the CloudFormation stack outputs.
+BUCKET="changeme-dr-backups"
+AWS_REGION="eu-west-2"
+
+# STANDARD, STANDARD_IA, GLACIER (Flexible Retrieval) or DEEP_ARCHIVE.
+# Keep the stack's ExpireDays in step: 35 for STANDARD/STANDARD_IA,
+# 90 for GLACIER, 180 for DEEP_ARCHIVE (minimum billed durations).
+STORAGE_CLASS="STANDARD"
+
+# Writer-user credentials (INI format, chmod 600). Upload-only keys.
+AWS_SHARED_CREDENTIALS_FILE="/etc/s3-backup/aws-credentials"
+AWS_PROFILE="backup-writer"
+
+# age PUBLIC key (age1...). The private key is only in your password manager.
+AGE_RECIPIENT="age1changeme"
+
+# Scratch space for building the archive (on the root disk): needs a bit more free space than
+# the folder's size. Must NOT be inside SOURCE_DIR.
+WORK_DIR="/var/lib/s3-backup/work"
+
+# status.json for Homepage. The backup-status container serves this folder.
+STATUS_DIR="/var/lib/s3-backup/status"
+
+# zstd level 1-19; 10 is a good speed/size balance.
+ZSTD_LEVEL=10

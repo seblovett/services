@@ -1,0 +1,230 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Write-only, Object-Locked S3 bucket for disaster-recovery backups.
+  Creates the bucket, a backup (upload-only) IAM user, a restore (read-only)
+  IAM user and an optional monthly cost alert. Access keys are NOT created
+  here (so secrets never appear in stack outputs) - create them in the IAM
+  console after the stack is deployed.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Globally unique bucket name, e.g. yourname-dr-backups-2026
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+
+  LockDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: >
+      COMPLIANCE-mode lock applied automatically to every new upload. Nobody,
+      including the AWS root user, can delete or overwrite a locked version
+      before this many days have passed. Use 1 while testing, then raise it.
+      Changing this only affects objects uploaded afterwards.
+
+  ExpireDays:
+    Type: Number
+    Default: 35
+    MinValue: 2
+    Description: >
+      Weekly backups under backups/ are removed after this many days. Must be
+      greater than LockDays. Suggested: 35 for STANDARD / STANDARD_IA,
+      180 for DEEP_ARCHIVE (you pay for 180 days there anyway).
+
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Email for the monthly AWS cost alert. Leave blank to skip.
+
+  MonthlyBudgetUSD:
+    Type: Number
+    Default: 3
+    Description: Alert when the whole account's monthly spend exceeds this (USD).
+
+Conditions:
+  CreateBudget: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    # Never let a stack delete/replace remove the bucket.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: COMPLIANCE
+            Days: !Ref LockDays
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          # Weekly backups: expire, then permanently remove the old version a
+          # day later. S3 will not remove a version that is still locked.
+          - Id: expire-weekly-backups
+            Status: Enabled
+            Prefix: backups/
+            ExpirationInDays: !Ref ExpireDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: tidy-delete-markers
+            Status: Enabled
+            Prefix: backups/
+            ExpiredObjectDeleteMarker: true
+          # Anything (including archive/) - clean up failed multipart uploads.
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          # Nothing expires archive/ automatically: one-off archives are kept
+          # until you delete them by hand (after their lock has passed).
+
+  BackupWriterUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${BucketName}-writer"
+      Policies:
+        - PolicyName: upload-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: UploadWeeklyBackupsOnly
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                Resource: !Sub "arn:aws:s3:::${BucketName}/backups/*"
+
+  BackupRestoreUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${BucketName}-restore"
+      Policies:
+        - PolicyName: read-and-restore
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListBucket
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:ListBucketVersions
+                Resource: !Sub "arn:aws:s3:::${BucketName}"
+              - Sid: ReadAndThaw
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:GetObjectAttributes
+                  - s3:RestoreObject
+                Resource: !Sub "arn:aws:s3:::${BucketName}/*"
+
+  # Belt and braces: even if someone later attaches a broader policy to the
+  # writer user, the bucket itself refuses destructive actions from it.
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${BucketName}"
+              - !Sub "arn:aws:s3:::${BucketName}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: DenyWriterDestructiveObjectActions
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt BackupWriterUser.Arn
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+              - s3:PutObjectRetention
+              - s3:PutObjectLegalHold
+              - s3:BypassGovernanceRetention
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:RestoreObject
+            Resource: !Sub "arn:aws:s3:::${BucketName}/*"
+          - Sid: DenyWriterBucketChanges
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt BackupWriterUser.Arn
+            Action:
+              - s3:DeleteBucket
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketPolicy
+              - s3:PutLifecycleConfiguration
+              - s3:PutBucketVersioning
+              - s3:PutBucketObjectLockConfiguration
+            Resource: !Sub "arn:aws:s3:::${BucketName}"
+          - Sid: DenyWriterOutsideBackupsPrefix
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt BackupWriterUser.Arn
+            Action: s3:PutObject
+            NotResource: !Sub "arn:aws:s3:::${BucketName}/backups/*"
+
+  CostAlert:
+    Type: AWS::Budgets::Budget
+    Condition: CreateBudget
+    Properties:
+      Budget:
+        BudgetName: !Sub "${BucketName}-monthly"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUSD
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+
+Outputs:
+  BucketName:
+    Value: !Ref BackupBucket
+  Region:
+    Value: !Ref AWS::Region
+  WriterUser:
+    Description: Create an access key for this user and put it on the server.
+    Value: !Ref BackupWriterUser
+  RestoreUser:
+    Description: Create an access key for this user and keep it ONLY in your password manager.
+    Value: !Ref BackupRestoreUser

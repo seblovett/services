@@ -1,0 +1,12 @@
+[Unit]
+Description=Run s3-backup weekly
+
+[Timer]
+# Sundays at 03:00 (server time), up to 30 min random delay.
+OnCalendar=Sun *-*-* 03:00:00
+RandomizedDelaySec=30min
+# If the server was off at that time, run as soon as it's back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

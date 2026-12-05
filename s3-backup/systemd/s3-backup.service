@@ -1,0 +1,25 @@
+[Unit]
+Description=Encrypted weekly backup to write-only S3
+Wants=network-online.target
+After=network-online.target
+# Don't start if the data volume isn't mounted.
+RequiresMountsFor=/mnt/vol_share_seblo
+
+[Service]
+Type=oneshot
+# Adjust if the services repo lives elsewhere.
+ExecStart=/root/services/s3-backup/s3-backup.sh --config /etc/s3-backup/backup.conf
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=6h
+
+# Hardening: read everything, write only to /var/lib/s3-backup (created by
+# systemd; holds work/, status/ and the last-success state).
+ProtectSystem=strict
+StateDirectory=s3-backup
+StateDirectoryMode=0755
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true

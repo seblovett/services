@@ -32,3 +32,37 @@
         widget:
           type: traefik
           url: https://traefik.{{HOMEPAGE_VAR_DOMAIN}}
+    - Off-site backup:
+        icon: mdi-cloud-lock
+        description: Weekly encrypted backup to S3 (Object Lock)
+        server: local-docker
+        container: backup-status
+        widget:
+          type: customapi
+          url: http://backup-status:8080/status.json
+          refreshInterval: 300000
+          display: list
+          mappings:
+            - field: status
+              label: Status
+              remap:
+                - value: ok
+                  to: OK
+                - value: warning
+                  to: OK with warnings
+                - value: failed
+                  to: FAILED
+                - value: running
+                  to: Running
+                - value: dry-run
+                  to: Dry run only
+                - any: true
+                  to: Unknown
+            - field: last_success
+              label: Last good backup
+              format: relativeDate
+            - field: last_size_bytes
+              label: Size
+              format: bytes
+            - field: message
+              label: Detail

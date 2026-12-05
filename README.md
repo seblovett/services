@@ -100,9 +100,7 @@ services/
 ├── .env                   # secrets and settings (chmod 600, never commit)
 ├── .env.example           # template for .env
 ├── README.md              # this file
-├── backup.sh              # backup script (restic → off-site storage)
-├── backup.env             # restic repository + credentials (chmod 600, never commit)
-├── backup.env.example     # template for backup.env
+├── s3-backup/             # weekly locked off-site backup (see s3-backup/README.md)
 ├── homepage/              # Homepage config (mounted at /app/config)
 │   ├── services.yaml      # tiles shown on the dashboard
 │   ├── docker.yaml        # how Homepage reaches Docker (via socket-proxy)
@@ -381,8 +379,8 @@ hostname to route on (it's TCP 445, no SNI), so it bypasses Traefik entirely.
     `docker compose up -d --force-recreate samba`.
 - **Storage** is `/srv/samba` on the host, mounted at `/storage`. It's owned by
   UID/GID `1100`, matching the `smbusers` group in `users.conf`. It's
-  deliberately **not** under `data/`: `backup.sh` stops the whole stack and
-  backs up `data/`, and a large file store would make that slow.
+  backed up weekly with everything else on the volume by
+  [`s3-backup`](s3-backup/README.md).
 - **Every client looks the same.** wg-easy NATs VPN traffic, so Samba sees one
   source address for all users. Access control is by SMB login, not by IP.
 - **Check the config** after editing `smb.conf`:
@@ -615,7 +613,7 @@ See [Backups and restore](#backups-and-restore) for the full guide. Quick
 manual backup:
 
 ```bash
-sudo ./backup.sh
+sudo systemctl start s3-backup
 ```
 
 ### Useful commands
@@ -632,163 +630,44 @@ docker network inspect proxy --format '{{range .Containers}}{{.Name}} {{.IPv4Add
 
 ## Backups and restore
 
-### What needs backing up
+Backups are handled by [`s3-backup/`](s3-backup/README.md): a weekly,
+encrypted, full backup of `/mnt/vol_share_seblo` (app data **and** the Samba
+share) to an S3 bucket in London with **Object Lock**. The droplet's keys can
+only upload, so even someone with root on the droplet can't read, change or
+delete existing backups. Status shows on Homepage (**Off-site backup** tile).
 
-| Path | Contains | If lost |
-|---|---|---|
-| `data/actual/` | Actual server data: budget files, sync data | Budgets gone (unless a device still has a local copy) |
-| `data/partdb/` | SQLite database, uploaded attachments, images | Whole parts inventory gone |
-| `data/wg-easy/` | WireGuard server keys, clients, admin login | Every device must be re-enrolled |
-| `data/traefik/acme.json` | Certificates | Not critical, Traefik re-issues automatically |
-| `homepage/` | Dashboard config | Minor, easy to recreate |
-| `samba/` | `smb.conf` and `users.conf` (SMB logins) | Share can't start; users must be recreated |
-| `/srv/samba` (outside `data/`) | The files in the share | **Not covered by `backup.sh`**: back it up separately (see below) |
-| `.env`, `docker-compose.yml`, `README.md`, `traefik-dynamic/` | Configuration and secrets | Stack can't be rebuilt as-is |
+Full setup, restore and disaster-recovery steps:
+[s3-backup/README.md](s3-backup/README.md).
 
-**The Samba share is deliberately not under `data/`.** `backup.sh` stops the
-stack for a consistent SQLite copy, and a big file store would make that
-downtime long. Plain files don't need the stack stopped, so give `/srv/samba`
-its own restic job (a separate cron entry, same repository or a different one)
-that doesn't stop any containers. Also check that `backup.sh` includes
-`samba/` (it holds `users.conf`); if it only copies `data/`, add it.
-
-Docker images are **not** backed up; they're re-downloaded with
-`docker compose pull`.
-
-Cockpit's host files (`/etc/cockpit/cockpit.conf` and the systemd override)
-are outside the `services` folder, so the backup doesn't cover them unless
-you add them to `backup.sh`. They're small; the [Cockpit](#cockpit-host-admin-ui)
-section has everything needed to recreate them.
-
-### Why the stack is stopped during a backup
-
-Part-DB, Actual and wg-easy all use SQLite databases. Copying a SQLite file
-while it's being written can produce a corrupt backup. The backup script
-stops the containers, takes the backup, and starts them again, typically a
-downtime of under a minute.
-
-### The approach: restic to off-site storage
-
-A backup kept only on the droplet doesn't survive the droplet being
-destroyed, so backups go **off-site** using
-[restic](https://restic.net/):
-
-- **Encrypted** before leaving the droplet. Important, since the backup
-  holds VPN private keys and the Cloudflare token.
-- **Deduplicated and incremental**: after the first run, only changes are
-  uploaded, so daily backups are cheap.
-- **Snapshots with retention**: keeps 7 daily, 4 weekly and 6 monthly
-  snapshots, so you can go back to before a mistake, not just to last night.
-- Works with many storage targets: S3-compatible object storage
-  (DigitalOcean Spaces, Backblaze B2, Wasabi), SFTP to another machine, and
-  more.
-
-Files involved:
-
-| File | Purpose |
-|---|---|
-| `backup.sh` | Stops the stack, runs restic, restarts, applies retention |
-| `backup.env` | Repository location, restic password, storage credentials |
-| `backup.env.example` | Template for `backup.env` |
-
-### One-time setup
-
-1. **Install restic** on the droplet:
-   ```bash
-   sudo apt update && sudo apt install -y restic
-   ```
-2. **Create storage.** For example, a DigitalOcean Spaces bucket (in a
-   different region from the droplet if you want region-level safety) plus a
-   Spaces access key. Any restic-supported backend works.
-3. **Configure:**
-   ```bash
-   cp backup.env.example backup.env && chmod 600 backup.env   # then edit
-   chmod +x backup.sh
-   ```
-4. **Initialise the repository** (once):
-   ```bash
-   sudo bash -c 'set -a; source backup.env; restic init'
-   ```
-5. **Save the restic password somewhere off the droplet**, e.g. in your
-   password manager. **Without it the backups cannot be decrypted, by
-   anyone.** Losing the droplet *and* this password means losing everything.
-6. **Run a first backup** and check it worked:
-   ```bash
-   sudo ./backup.sh
-   sudo bash -c 'set -a; source backup.env; restic snapshots'
-   ```
-
-Run the script with `sudo`: some files in `data/` are owned by the users
-inside the containers, so only root can read all of them.
-
-### Scheduling (daily)
+Quick reference:
 
 ```bash
-sudo crontab -e
+sudo systemctl start s3-backup              # run a backup now
+journalctl -u s3-backup -n 50               # its log
+cat /var/lib/s3-backup/status/status.json   # what Homepage shows
 ```
 
-Add (adjust the path to where the `services` folder lives):
-
-```
-30 3 * * * /root/services/backup.sh >> /var/log/selfhost-backup.log 2>&1
-```
-
-This runs at 03:30 every day, in the droplet's timezone (usually UTC).
-Check the log occasionally: `sudo tail -n 50 /var/log/selfhost-backup.log`.
-
-### Restoring
-
-**A single file or folder** (e.g. Part-DB attachments deleted by mistake):
+Restores run from any machine with the **restore** keys and the age private
+key (both only in the password manager), never with the droplet's keys:
 
 ```bash
-sudo bash -c 'set -a; source backup.env; restic snapshots'      # pick a snapshot ID, or use "latest"
-sudo bash -c 'set -a; source backup.env; restic restore latest --target /tmp/restore --include /root/services/data/partdb'
+./s3-backup/s3-restore.sh list    --bucket <bucket> --profile backup-restore
+./s3-backup/s3-restore.sh verify  --latest --bucket <bucket> --profile backup-restore --identity key.txt
+./s3-backup/s3-restore.sh restore --latest --bucket <bucket> --profile backup-restore --identity key.txt --dest /mnt/restore
 ```
 
-Inspect `/tmp/restore`, then stop the affected service, copy the files back
-into place, and start it again:
+**Not in the backup:** `.env` and `samba/users.conf` (keep copies in the
+password manager), the repo itself (it's in git), and Cockpit's host config.
 
-```bash
-docker compose stop partdb
-sudo cp -a /tmp/restore/root/services/data/partdb/. data/partdb/
-docker compose start partdb
-```
+**Containers keep running during the backup.** A SQLite database written
+mid-backup could be captured inconsistently, and tar flags changed files as
+a warning on the tile. For a guaranteed-consistent copy of one app, stop it
+and run a backup by hand.
 
-Restic stores the full original path, which is why the restored files
-appear under `/tmp/restore/root/services/...`.
-
-**Everything, on a new droplet:**
-
-1. Install Docker and restic, and set up the firewall (see
-   [First-time setup](#first-time-setup), step 1).
-2. Recreate `backup.env` (from your password manager) and restore into the
-   original path:
-   ```bash
-   sudo bash -c 'set -a; source backup.env; restic restore latest --target /'
-   ```
-3. `cd` into the `services` folder and run `docker compose up -d`.
-4. If the new droplet has a **different public IP**: update `WG_HOST` in
-   `.env`, change the host in the wg-easy admin UI, and re-import the client
-   config on each device. With the same IP (e.g. a DigitalOcean reserved IP),
-   existing VPN clients keep working.
-
-### Test your restores
-
-A backup that has never been restored is a hope, not a backup. Every few
-months:
-
-- Run `sudo bash -c 'set -a; source backup.env; restic check'` to verify
-  the repository's integrity.
-- Restore the latest snapshot to `/tmp/restore` and check a few files open,
-  e.g. that `data/partdb/db/app.db` is there and non-empty.
-
-### Extra layers (optional)
-
-- **DigitalOcean droplet backups/snapshots** give a quick whole-machine
-  rollback. They complement restic but don't replace it: they're in the
-  same account and aren't consistent snapshots of running databases.
-- **Actual Budget export** (Settings → Export data) gives a portable copy
-  of a budget that can be imported into any Actual install.
+**Extra layers (optional):** DigitalOcean droplet backups/snapshots give a
+quick whole-machine rollback, and Actual Budget's own export (Settings →
+Export data) gives a portable budget copy. Neither replaces the off-site,
+locked backup.
 
 ---
 
@@ -910,7 +789,7 @@ Check `TRUSTED_PROXIES` covers the `proxy` subnet.
   and allows only the proxy subnet. Treat the `users.conf` passwords like
   any other secret.
 - Consider restricting SSH to key-only auth (and ideally to known IPs).
-- `.env`, `backup.env`, `data/wg-easy/` and `data/traefik/acme.json` contain secrets. Keep
+- `.env`, `samba/users.conf`, `/etc/s3-backup/`, `data/wg-easy/` and `data/traefik/acme.json` contain secrets. Keep
   them out of git and out of unencrypted backups.
 - Anyone with a VPN client config can reach every service. Revoke lost or
   old devices in the wg-easy UI, and keep strong passwords on each app,
