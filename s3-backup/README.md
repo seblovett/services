@@ -116,15 +116,28 @@ CloudFormation. In **IAM → Users**:
 
 ### 3. Create the encryption key (on your laptop, not the droplet)
 
+Do this **outside the repo folder** (e.g. in `~`), so the private key can
+never end up in git.
+
 ```bash
-brew install age            # or: apt install age
-age-keygen -o backup-key.txt
+brew install age
 ```
 
-It prints `Public key: age1...`, which goes in `backup.conf`. Then:
+```bash
+cd ~ && age-keygen -pq -o backup-key.txt
+```
+
+`-pq` makes a **post-quantum** key (public key starts `age1pq1...`). It
+protects against someone storing your backups now and decrypting them with
+a future quantum computer, which matters most for the long-lived read-only
+archive. It needs **age 1.3 or later on every machine that encrypts or
+decrypts** (step 4 covers the droplet). Leave out `-pq` for a classic
+`age1...` key that works with any age version.
+
+It prints the public key, which goes in `backup.conf`. Then:
 
 1. Copy the whole contents of `backup-key.txt` into your password manager.
-2. Delete the file: `rm backup-key.txt`.
+2. Delete the file: `rm ~/backup-key.txt`.
 
 **Without this private key the backups can't be decrypted by anyone.** Keep
 it in your password manager and somewhere else offline (e.g. printed).
@@ -132,8 +145,32 @@ it in your password manager and somewhere else offline (e.g. printed).
 ### 4. Install on the droplet
 
 ```bash
-sudo apt update && sudo apt install -y zstd age unzip
+sudo apt update && sudo apt install -y zstd unzip
 ```
+
+**age 1.3 or later** is required for post-quantum keys. Ubuntu's `apt`
+package is older (1.1.1 on 24.04) and fails with
+`"age-plugin-pq": executable file not found`. Install the official release
+instead: on https://github.com/FiloSottile/age/releases, copy the link to
+the latest `age-v1.x.x-linux-amd64.tar.gz` (use `linux-arm64` on an ARM
+server), then:
+
+```bash
+cd /tmp && curl -sSLo age.tar.gz <link copied from the releases page>
+```
+
+```bash
+tar -xzf age.tar.gz && sudo install -m 755 age/age age/age-keygen /usr/local/bin/
+```
+
+```bash
+sudo apt remove -y age; hash -r; age --version
+```
+
+`age --version` must show 1.3 or later. `s3-backup.sh` checks before it
+starts the archive, and stops with a clear message if the installed age
+can't encrypt to your key. `s3-restore.sh` checks the private key the same
+way before downloading anything.
 
 AWS CLI **v2** is required (Ubuntu's `awscli` package is v1 or missing):
 
@@ -190,7 +227,7 @@ cat /var/lib/s3-backup/status/status.json
 
 ### 6. Prove you can restore (on your laptop)
 
-Do this now, not during a disaster. On a machine with `aws` (v2), `age` and
+Do this now, not during a disaster. On a machine with `aws` (v2), `age` (1.3+ for a post-quantum key) and
 `zstd`:
 
 ```bash
@@ -300,7 +337,7 @@ in `backup.conf` so the weekly job skips it. Restore it with
 1. **New droplet**: install Docker, set up the firewall and clone the
    `services` repo (main README, First-time setup). Recreate `.env` and
    `samba/users.conf` from your password manager (see "Not covered" below).
-2. Install `zstd`, `age` and AWS CLI v2 (step 4). Use the **restore** keys from
+2. Install `zstd`, `age` 1.3+ and AWS CLI v2 (step 4). Use the **restore** keys from
    your password manager, not the writer keys:
    ```bash
    aws configure --profile backup-restore

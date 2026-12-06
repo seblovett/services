@@ -108,6 +108,16 @@ if (( LATEST )); then
 fi
 [[ -n "$KEY" ]] || { echo "--latest or --key is required" >&2; exit 2; }
 [[ -n "$IDENTITY" && -r "$IDENTITY" ]] || { echo "--identity must be a readable age key file" >&2; exit 2; }
+
+# Check this age can read the key before downloading anything. Skipped for a
+# passphrase-protected key file (age prompts for it later instead).
+first_line=$(head -n 1 "$IDENTITY")
+if [[ "$first_line" != age-encryption.org/* && "$first_line" != "-----BEGIN AGE ENCRYPTED FILE-----" ]] \
+   && command -v age-keygen >/dev/null 2>&1; then
+  if ! age-keygen -y "$IDENTITY" >/dev/null 2>&1; then
+    die "age $(age --version 2>/dev/null || echo '(unknown version)') cannot read the key in $IDENTITY. A post-quantum key needs age 1.3 or later; otherwise check the file holds the full AGE-SECRET-KEY line."
+  fi
+fi
 case "$TIER" in Bulk|Standard) ;; *) echo "--tier must be Bulk or Standard" >&2; exit 2 ;; esac
 
 if [[ "$CMD" == restore ]]; then

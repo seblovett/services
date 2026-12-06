@@ -1,2 +1,10 @@
 .env
 samba/users.conf
+
+# Never commit backup secrets: age private keys, AWS access-key downloads,
+# or a filled-in backup config.
+*backup-key*.txt
+*accessKeys*.csv
+*_credentials.csv
+s3-backup/backup.conf
+s3-backup/aws-credentials

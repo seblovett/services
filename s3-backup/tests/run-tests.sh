@@ -65,13 +65,47 @@ fi
 EOF
 cat > "$T/bin/age" <<'EOF'
 #!/usr/bin/env bash
-# Fake age: prefixes a marker line. Supports `-r R -o OUT IN` and `-d -i ID IN`.
+# Fake age: prefixes a marker line instead of encrypting.
+#   age [-r R] [-o OUT] [IN]      age -d -i ID [IN]      age --version
+# FAKE_AGE_OLD=1 behaves like age 1.1.1: post-quantum (age1pq1...) recipients
+# fail the way the real one does. "age1invalid" is always rejected.
 set -euo pipefail
-if [[ "$1" == -d ]]; then
-  [[ -r "$3" ]] || { echo "no identity" >&2; exit 1; }
-  { IFS= read -r first; [[ "$first" == "FAKE-AGE v1" ]] || { echo "age: bad header" >&2; exit 1; }; cat; } < "$4"
+ver=v1.3.1; [[ -n "${FAKE_AGE_OLD:-}" ]] && ver=v1.1.1
+dec=0 id="" rcpt="" out="" in=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version) echo "$ver"; exit 0 ;;
+    -d) dec=1; shift ;;
+    -i) id=$2; shift 2 ;;
+    -r) rcpt=$2; shift 2 ;;
+    -o) out=$2; shift 2 ;;
+    *) in=$1; shift ;;
+  esac
+done
+if (( dec )); then
+  [[ -r "$id" ]] || { echo "age: error: no identity" >&2; exit 1; }
+  { IFS= read -r first; [[ "$first" == "FAKE-AGE v1" ]] || { echo "age: bad header" >&2; exit 1; }; cat; } < "${in:-/dev/stdin}"
+  exit 0
+fi
+if [[ "$rcpt" == age1pq1* && -n "${FAKE_AGE_OLD:-}" ]]; then
+  echo 'age: error: failed to wrap key for recipient #0: pq plugin: couldn'"'"'t start plugin: exec: "age-plugin-pq": executable file not found in $PATH' >&2
+  exit 1
+fi
+[[ "$rcpt" == age1invalid ]] && { echo "age: error: malformed recipient" >&2; exit 1; }
+if [[ -n "$out" ]]; then { echo "FAKE-AGE v1"; cat "${in:-/dev/stdin}"; } > "$out"
+else echo "FAKE-AGE v1"; cat "${in:-/dev/stdin}"; fi
+EOF
+cat > "$T/bin/age-keygen" <<'EOF'
+#!/usr/bin/env bash
+# Fake age-keygen -y FILE: old versions can't read post-quantum identities.
+set -euo pipefail
+[[ "$1" == -y ]] || exit 2
+grep -q '^AGE-SECRET-KEY-' "$2" || { echo "malformed secret key" >&2; exit 1; }
+if grep -q '^AGE-SECRET-KEY-PQ-' "$2"; then
+  [[ -n "${FAKE_AGE_OLD:-}" ]] && { echo "unknown identity type" >&2; exit 1; }
+  echo age1pq1fakerecipient
 else
-  { echo "FAKE-AGE v1"; cat "$5"; } > "$4"
+  echo age1fakerecipient
 fi
 EOF
 cat > "$T/bin/flock" <<'EOF'
@@ -98,8 +132,9 @@ head -c 200000 /dev/urandom > "$SRC/share/photos/img.bin"
 echo "old stuff" > "$SRC/share/read-only-archive/big.iso"
 echo "junk" > "$SRC/share/.DS_Store"
 echo "AGE-SECRET-KEY-FAKE" > "$T/identity.txt"
+echo "AGE-SECRET-KEY-PQ-FAKE" > "$T/identity-pq.txt"
 
-write_conf() {  # write_conf STORAGE_CLASS [SOURCE]
+write_conf() {  # write_conf STORAGE_CLASS [SOURCE] [RECIPIENT]
   cat > "$T/backup.conf" <<EOF
 SOURCE_DIR="${2:-$SRC}"
 EXCLUDES=("vol_share_seblo/share/read-only-archive" "*/.DS_Store")
@@ -107,7 +142,7 @@ HOST_LABEL="testhost"
 BUCKET="test-bucket"
 AWS_REGION="eu-west-2"
 STORAGE_CLASS="$1"
-AGE_RECIPIENT="age1testrecipient"
+AGE_RECIPIENT="${3:-age1testrecipient}"
 WORK_DIR="$T/state/work"
 STATUS_DIR="$T/state/status"
 ZSTD_LEVEL=3
@@ -180,6 +215,24 @@ echo "7. Dry run"
 rm -rf "$T/s3/backups"; write_conf STANDARD
 check "dry run exits 0" bash -c "'$ROOT/s3-backup.sh' --config '$T/backup.conf' --dry-run >/dev/null 2>&1"
 check "dry run uploads nothing" [ ! -d "$T/s3/backups" ]
+
+echo "8. age version / key checks"
+rm -rf "$T/s3/backups"
+write_conf STANDARD "$SRC" age1pq1testrecipient
+check "old age + post-quantum key fails" bash -c "FAKE_AGE_OLD=1 '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1; [ \$? -eq 1 ]"
+check "status names the age 1.3 requirement" grep -q 'needs age 1.3 or later' "$T/state/status/status.json"
+check "it failed before archiving (no upload, work dir empty)" bash -c "[ ! -d '$T/s3/backups' ] && [ -z \"\$(ls -A '$T/state/work' 2>/dev/null)\" ]"
+check "new age + post-quantum key works" backup
+write_conf STANDARD "$SRC" age1invalid
+check "bad recipient fails with age's message" bash -c "'$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1; grep -q 'malformed recipient' '$T/state/status/status.json'"
+write_conf STANDARD
+check "backup with classic key ok" backup
+check "restore: old age + post-quantum identity fails early" bash -c "FAKE_AGE_OLD=1 '$ROOT/s3-restore.sh' verify --latest --identity '$T/identity-pq.txt' --bucket test-bucket 2>&1 | grep -q 'cannot read the key'"
+echo "not a key" > "$T/identity-bad.txt"
+check "restore: malformed identity fails early" bash -c "! '$ROOT/s3-restore.sh' verify --latest --identity '$T/identity-bad.txt' --bucket test-bucket >/dev/null 2>&1"
+printf 'age-encryption.org/v1\\n-> scrypt xyz\\n' > "$T/identity-pass.txt"
+check "restore: passphrase-protected identity skips the check" bash -c "'$ROOT/s3-restore.sh' verify --latest --identity '$T/identity-pass.txt' --bucket test-bucket 2>&1 | grep -q 'SHA-256 OK'"
+check "restore: classic identity still verifies" restore verify --latest --identity "$T/identity.txt"
 
 echo
 echo "passed: $PASS  failed: $FAIL"

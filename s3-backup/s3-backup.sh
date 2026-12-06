@@ -154,6 +154,16 @@ done
 aws_ver=$(aws --version 2>&1 || true)
 [[ "$aws_ver" == aws-cli/2.* ]] || fail "AWS CLI v2 is required (found: ${aws_ver:-none})"
 
+# Prove this age can encrypt to the recipient before spending time on the
+# archive. Catches typos and keys this age version doesn't understand.
+if ! age_err=$(printf 'test' | age -r "$AGE_RECIPIENT" 2>&1 >/dev/null); then
+  age_ver=$(age --version 2>/dev/null || echo unknown)
+  if [[ "$AGE_RECIPIENT" == age1pq1* ]]; then
+    fail "AGE_RECIPIENT is a post-quantum key, which needs age 1.3 or later (installed: $age_ver). See s3-backup/README.md step 4."
+  fi
+  fail "age cannot encrypt to AGE_RECIPIENT (age $age_ver): ${age_err//$'\n'/ }"
+fi
+
 [[ -d "$SOURCE_DIR" ]] || fail "SOURCE_DIR $SOURCE_DIR does not exist (is the disk mounted?)"
 [[ -r "$SOURCE_DIR" && -x "$SOURCE_DIR" ]] || fail "SOURCE_DIR $SOURCE_DIR is not readable"
 if [[ -z "$(ls -A "$SOURCE_DIR")" ]]; then
