@@ -4,8 +4,10 @@
 #
 #   s3-backup.sh [--config FILE] [--dry-run]
 #
-# Steps: tar | zstd -> verify the archive reads back -> age-encrypt to the
-# public key -> sha256 -> upload archive + manifest -> write status.json.
+# Steps, in one pass: tar | zstd | age-encrypt to the public key, while a copy
+# of the compressed stream is read back to prove the archive is complete.
+# Then sha256 -> upload archive + manifest -> write status.json. Only the
+# encrypted archive is written to disk (about the size of the data, once).
 #
 # The server only ever holds the age PUBLIC key and upload-only AWS keys, so
 # a compromised server can neither read nor delete existing backups.
@@ -18,7 +20,7 @@ umask 077
 CONFIG="/etc/s3-backup/backup.conf"
 DRY_RUN=0
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -172,14 +174,23 @@ fi
 
 write_status "running" "Backup started $START_ISO"
 
-src_kb=$(du -sk "$SOURCE_DIR" | awk '{print $1}')
-free_kb=$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')
-# Compressed output is at most ~source size; keep 512 MB headroom.
-(( free_kb > src_kb + 524288 )) \
-  || fail "not enough space in $WORK_DIR: need ~$(( (src_kb + 524288) / 1024 )) MB, have $(( free_kb / 1024 )) MB"
-
 # Remove leftovers from a run that was killed (we hold the lock, so safe).
+# Done before measuring free space so they don't count against us.
 rm -rf "$WORK_DIR"/run.* 2>/dev/null || true
+
+# Only the encrypted archive is ever written to disk, and it is at most about
+# the size of the data going into it. Measure the source minus EXCLUDES (GNU
+# du understands the same patterns as tar; fall back to the whole folder).
+du_args=(-sk)
+for ex in "${EXCLUDES[@]}"; do du_args+=("--exclude=$ex"); done
+# (`|| true` inside: a du without --exclude support must not trip the ERR trap.)
+src_kb=$( { du "${du_args[@]}" "$SOURCE_DIR" 2>/dev/null || true; } | awk 'NR==1 {print $1}')
+[[ "$src_kb" =~ ^[0-9]+$ ]] || src_kb=$(du -sk "$SOURCE_DIR" | awk '{print $1}')
+free_kb=$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')
+RESERVE_KB=524288   # always leave 512 MB free on that disk for everything else
+(( free_kb > src_kb + RESERVE_KB )) \
+  || fail "not enough space in $WORK_DIR: need ~$(( (src_kb + RESERVE_KB) / 1024 )) MB, have $(( free_kb / 1024 )) MB"
+
 RUN_DIR=$(mktemp -d "$WORK_DIR/run.XXXXXX")
 
 src_parent=$(dirname "$SOURCE_DIR")
@@ -188,8 +199,8 @@ ts=$(date -u +%Y%m%dT%H%M%SZ)
 base="backups/${HOST_LABEL}/${ts}_${src_name}"
 archive_key="${base}.tar.zst.age"
 manifest_key="${base}.manifest.json"
-zst="$RUN_DIR/archive.tar.zst"
 enc="$RUN_DIR/archive.tar.zst.age"
+fifo="$RUN_DIR/verify.fifo"
 manifest="$RUN_DIR/manifest.json"
 
 # ------------------------------------------------------------- archive ----
@@ -198,41 +209,61 @@ tar_args=(-C "$src_parent" -cf -)
 for ex in "${EXCLUDES[@]}"; do tar_args+=("--exclude=$ex"); done
 tar_args+=("$src_name")
 
-# Run the pipeline without the ERR trap so we can judge tar's exit code:
+# One pass: tar | zstd | tee | age > file. tee also feeds the compressed
+# stream through a FIFO to a checker that decompresses it and lists every
+# entry, so the exact bytes being encrypted are proven to be a readable
+# archive, without ever storing an unencrypted copy on disk.
+mkfifo "$fifo"
+(
+  # This subshell inherits the ERR/EXIT traps; it must only report its exit
+  # codes, never run on_error/cleanup itself (that would delete RUN_DIR
+  # while the main pipeline is still writing to it).
+  trap - ERR EXIT
+  set +e
+  zstd -dc < "$fifo" | tar -tf - | wc -l | tr -d ' ' > "$RUN_DIR/verify.count"
+  echo "${PIPESTATUS[0]} ${PIPESTATUS[1]}" > "$RUN_DIR/verify.rc"
+) &
+verify_pid=$!
+
+# Run the pipeline without the ERR trap so we can judge each exit code:
 # GNU tar exits 1 when a file changed while being read - a warning, not fatal.
 trap - ERR
 set +e
-tar "${tar_args[@]}" | zstd -q -T0 "-$ZSTD_LEVEL" -c > "$zst"
+tar "${tar_args[@]}" | zstd -q -T0 "-$ZSTD_LEVEL" -c | tee "$fifo" | age -r "$AGE_RECIPIENT" -o "$enc"
 rcs=("${PIPESTATUS[@]}")
+wait "$verify_pid"
 set -e
 trap 'on_error "$LINENO" "$BASH_COMMAND" "$?"' ERR
 
-tar_rc=${rcs[0]} zstd_rc=${rcs[1]}
+tar_rc=${rcs[0]} zstd_rc=${rcs[1]} tee_rc=${rcs[2]} age_rc=${rcs[3]}
+read -r vzstd_rc vtar_rc < "$RUN_DIR/verify.rc" || fail "archive check did not run"
+file_count=$(cat "$RUN_DIR/verify.count" 2>/dev/null || echo 0)
+
+if (( age_rc != 0 )); then
+  free_kb=$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')
+  (( free_kb < RESERVE_KB )) && fail "age failed (exit $age_rc): $WORK_DIR ran out of space"
+  fail "age failed (exit $age_rc)"
+fi
+# Check the archive result before zstd/tee: if the checker rejects the stream,
+# they then die of a broken pipe, which would hide the real cause.
+(( vzstd_rc == 0 && vtar_rc == 0 )) \
+  || fail "archive check failed: the compressed stream did not read back (check: zstd $vzstd_rc, tar $vtar_rc; writer: zstd $zstd_rc)"
 (( zstd_rc == 0 )) || fail "zstd failed (exit $zstd_rc)"
+(( tee_rc == 0 )) || fail "tee failed (exit $tee_rc)"
 WARNINGS=()
 case "$tar_rc" in
   0) ;;
   1) WARNINGS+=("some files changed while being archived") ; log "WARNING: tar reported files changed during read" ;;
   *) fail "tar failed (exit $tar_rc)" ;;
 esac
+rm -f "$fifo"
 
-# ---------------------------------------------------------------- verify ----
-log "verifying archive reads back"
-file_count=$(zstd -dc "$zst" | tar -tf - | wc -l | tr -d ' ')
-(( file_count > 0 )) || fail "archive verification found no entries"
+(( file_count > 0 )) || fail "archive check found no entries"
+log "archive checked: $file_count entries"
 if [[ "$LAST_FILE_COUNT" =~ ^[0-9]+$ ]] && (( LAST_FILE_COUNT > 0 )) && (( file_count * 2 < LAST_FILE_COUNT )); then
   WARNINGS+=("file count dropped from $LAST_FILE_COUNT to $file_count - check for data loss")
   log "WARNING: file count dropped from $LAST_FILE_COUNT to $file_count"
 fi
-
-zst_kb=$(( $(wc -c < "$zst") / 1024 ))
-free_kb=$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')
-(( free_kb > zst_kb + 262144 )) || fail "not enough space in $WORK_DIR to encrypt (${zst_kb} KB archive)"
-
-# --------------------------------------------------------------- encrypt ----
-log "encrypting"
-age -r "$AGE_RECIPIENT" -o "$enc" "$zst"
-rm -f "$zst"
 
 size=$(wc -c < "$enc" | tr -d ' ')
 sha=$(sha256sum "$enc" | awk '{print $1}')

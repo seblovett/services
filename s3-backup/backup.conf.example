@@ -31,8 +31,9 @@ AWS_PROFILE="backup-writer"
 # age PUBLIC key (age1...). The private key is only in your password manager.
 AGE_RECIPIENT="age1changeme"
 
-# Scratch space for building the archive (on the root disk): needs a bit more free space than
-# the folder's size. Must NOT be inside SOURCE_DIR.
+# Where the encrypted archive is written before upload (on the root disk).
+# Needs free space of about the folder's size (minus EXCLUDES) + 512 MB.
+# Must NOT be inside SOURCE_DIR.
 WORK_DIR="/var/lib/s3-backup/work"
 
 # status.json for Homepage. The backup-status container serves this folder.

@@ -10,7 +10,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 T=$(mktemp -d)
-trap 'rm -rf "$T"' EXIT
+trap '[[ -n "${KEEP_TEST_DIR:-}" ]] && echo "kept $T" || rm -rf "$T"' EXIT
 
 PASS=0 FAIL=0
 ok()   { PASS=$((PASS+1)); printf '  ok   %s\n' "$*"; }
@@ -92,7 +92,12 @@ if [[ "$rcpt" == age1pq1* && -n "${FAKE_AGE_OLD:-}" ]]; then
   exit 1
 fi
 [[ "$rcpt" == age1invalid ]] && { echo "age: error: malformed recipient" >&2; exit 1; }
-if [[ -n "$out" ]]; then { echo "FAKE-AGE v1"; cat "${in:-/dev/stdin}"; } > "$out"
+if [[ -n "$out" && -n "${FAKE_AGE_FAIL:-}" ]]; then echo "age: error: simulated failure" >&2; exit 1; fi
+# Record which files exist in the run folder while encrypting (disk-use test).
+if [[ -n "$out" ]]; then
+  { echo "FAKE-AGE v1"; cat "${in:-/dev/stdin}"; } > "$out"
+  # Probe after writing, while still "inside" the encrypt step.
+  if [[ -n "${FAKE_AGE_PROBE:-}" ]]; then ls "$(dirname "$out")" > "$FAKE_AGE_PROBE"; fi
 else echo "FAKE-AGE v1"; cat "${in:-/dev/stdin}"; fi
 EOF
 cat > "$T/bin/age-keygen" <<'EOF'
@@ -120,6 +125,17 @@ EOF
 if ! command -v sha256sum >/dev/null; then
   printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > "$T/bin/sha256sum"
 fi
+REAL_ZSTD=$(command -v zstd)
+cat > "$T/bin/zstd" <<EOF
+#!/usr/bin/env bash
+# Wraps the real zstd. FAKE_ZSTD_TRUNCATE=1 cuts the *compressed* output short
+# (simulates a corrupt stream); decompression is never touched.
+if [[ -n "\${FAKE_ZSTD_TRUNCATE:-}" && " \$* " == *" -c "* && " \$* " != *" -d"* ]]; then
+  "$REAL_ZSTD" "\$@" | head -c 2000
+  exit 0
+fi
+exec "$REAL_ZSTD" "\$@"
+EOF
 chmod +x "$T/bin"/*
 export PATH="$T/bin:$PATH" FAKE_S3="$T/s3"
 
@@ -233,6 +249,20 @@ check "restore: malformed identity fails early" bash -c "! '$ROOT/s3-restore.sh'
 printf 'age-encryption.org/v1\\n-> scrypt xyz\\n' > "$T/identity-pass.txt"
 check "restore: passphrase-protected identity skips the check" bash -c "'$ROOT/s3-restore.sh' verify --latest --identity '$T/identity-pass.txt' --bucket test-bucket 2>&1 | grep -q 'SHA-256 OK'"
 check "restore: classic identity still verifies" restore verify --latest --identity "$T/identity.txt"
+
+echo "9. Single-pass pipeline"
+rm -rf "$T/s3/backups"; write_conf STANDARD
+check "only the encrypted file is on disk while encrypting" bash -c "FAKE_AGE_PROBE='$T/probe.txt' '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1 && [ \"\$(grep -v -e '^verify\.' -e '^archive\.tar\.zst\.age\$' '$T/probe.txt')\" = '' ] && grep -qx 'archive.tar.zst.age' '$T/probe.txt'"
+check "file count recorded from the in-stream check" grep -q '"file_count": [1-9]' "$(find "$T/s3/backups" -name '*.manifest.json' | head -1)"
+check "single-pass archive restores intact" bash -c "rm -rf '$T/restored2' && '$ROOT/s3-restore.sh' restore --latest --identity '$T/identity.txt' --dest '$T/restored2' --bucket test-bucket >/dev/null 2>&1 && cmp -s '$SRC/share/photos/img.bin' '$T/restored2/vol_share_seblo/share/photos/img.bin'"
+rm -rf "$T/s3/backups"
+check "corrupt compressed stream is caught" bash -c "FAKE_ZSTD_TRUNCATE=1 '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1; [ \$? -eq 1 ]"
+check "status explains the archive check failed" grep -q 'archive check failed' "$T/state/status/status.json"
+check "nothing uploaded after a corrupt stream" [ ! -d "$T/s3/backups" ]
+check "age failing mid-stream is caught" bash -c "FAKE_AGE_FAIL=1 '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1; [ \$? -eq 1 ] && grep -q 'age failed' '$T/state/status/status.json'"
+check "work dir clean after pipeline failures" [ -z "$(ls -A "$T/state/work")" ]
+mkdir -p "$T/state/work/run.leftover"; head -c 100000 /dev/urandom > "$T/state/work/run.leftover/archive.tar.zst"
+check "leftovers from a killed run are removed" bash -c "'$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1 && [ ! -e '$T/state/work/run.leftover' ]"
 
 echo
 echo "passed: $PASS  failed: $FAIL"

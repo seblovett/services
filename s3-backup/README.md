@@ -21,7 +21,7 @@ they cannot read, change or delete any existing backup.
 | File | Purpose |
 |---|---|
 | `backup-bucket.cfn.yaml` | CloudFormation template: bucket, lock, lifecycle, IAM users, cost alert |
-| `s3-backup.sh` | Runs on the droplet: tar → zstd → verify → age → upload → `status.json` |
+| `s3-backup.sh` | Runs on the droplet: tar → zstd → age in one pass (with an in-stream archive check) → upload → `status.json` |
 | `s3-restore.sh` | Runs anywhere with the restore keys + private key: `list`, `verify`, `restore` |
 | `print-key-qr.sh` | Makes a printable paper backup (QR code + text) of the age private key |
 | `backup.conf.example` | Template for `/etc/s3-backup/backup.conf` |
@@ -39,9 +39,9 @@ droplet (weekly)                                          AWS eu-west-2
 /mnt/vol_share_seblo
    │ tar (minus EXCLUDES)
    ▼
- zstd ──► read back every entry (catches a bad archive)
-   │
-   ▼
+ zstd ──┬──► copy read back: every entry listed (catches a bad archive)
+   │    │
+   ▼    
  age -r <public key>  ──► sha256 ──► upload ─────────────► s3://BUCKET/backups/droplet/
    │                                (writer keys:          20261206T030012Z_vol_share_seblo.tar.zst.age
    │                                 PutObject only)       20261206T030012Z_vol_share_seblo.manifest.json
@@ -236,9 +236,14 @@ aws_access_key_id = AKIA...
 aws_secret_access_key = ...
 ```
 
-**Check the root disk has room.** The archive is built in
-`/var/lib/s3-backup/work` and needs a little more free space than the
-compressed size: check with `df -h /var/lib`.
+**Check the root disk has room.** The encrypted archive is written to
+`/var/lib/s3-backup/work` before upload, in a single pass: nothing
+unencrypted is ever stored. Before starting, the script requires free space
+of at least the size of the folder being backed up (minus `EXCLUDES`) plus
+512 MB, which is always left free for the rest of the system. Compare
+`sudo du -sh /mnt/vol_share_seblo` with `df -h /var/lib`. If the data
+outgrows the disk, the next step is uploading straight from the pipeline
+with no local file at all; ask before resizing the disk.
 
 ### 5. First run
 
