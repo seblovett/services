@@ -23,6 +23,7 @@ they cannot read, change or delete any existing backup.
 | `backup-bucket.cfn.yaml` | CloudFormation template: bucket, lock, lifecycle, IAM users, cost alert |
 | `s3-backup.sh` | Runs on the droplet: tar → zstd → verify → age → upload → `status.json` |
 | `s3-restore.sh` | Runs anywhere with the restore keys + private key: `list`, `verify`, `restore` |
+| `print-key-qr.sh` | Makes a printable paper backup (QR code + text) of the age private key |
 | `backup.conf.example` | Template for `/etc/s3-backup/backup.conf` |
 | `systemd/s3-backup.{service,timer}` | Weekly schedule (Sunday 03:00, catches up if the droplet was off) |
 | `tests/run-tests.sh` | Offline end-to-end tests with a fake S3 (no AWS needed) |
@@ -127,20 +128,50 @@ brew install age
 cd ~ && age-keygen -pq -o backup-key.txt
 ```
 
-`-pq` makes a **post-quantum** key (public key starts `age1pq1...`). It
-protects against someone storing your backups now and decrypting them with
-a future quantum computer, which matters most for the long-lived read-only
-archive. It needs **age 1.3 or later on every machine that encrypts or
-decrypts** (step 4 covers the droplet). Leave out `-pq` for a classic
-`age1...` key that works with any age version.
+This makes a **post-quantum** key (public key starts `age1pq1...`); from age
+1.4 that's also the default without `-pq`. It protects against someone
+storing your backups now and decrypting them with a future quantum computer,
+which matters most for the long-lived read-only archive. It needs **age 1.3
+or later on every machine that encrypts or decrypts** (step 4 covers the
+droplet). For a classic `age1...` key that works with any age version, use
+`age-keygen -pq=false` on age 1.4+, or plain `age-keygen` on older versions.
 
 It prints the public key, which goes in `backup.conf`. Then:
 
 1. Copy the whole contents of `backup-key.txt` into your password manager.
-2. Delete the file: `rm ~/backup-key.txt`.
+2. Make a printed copy (below).
+3. Delete the file: `rm ~/backup-key.txt`.
 
 **Without this private key the backups can't be decrypted by anyone.** Keep
-it in your password manager and somewhere else offline (e.g. printed).
+it in your password manager and on paper somewhere safe, away from the
+server.
+
+#### Printed copy (QR code)
+
+```bash
+brew install qrencode zbar
+```
+
+```bash
+./s3-backup/print-key-qr.sh ~/backup-key.txt
+```
+
+This opens a one-page sheet in your browser: a QR code of the private key,
+the same key as text in groups of four (for typing in if the QR code won't
+scan), a short fingerprint of the public key, and restore instructions.
+Before showing the page, the script decodes the QR image and checks it
+matches the key. Print it, close the tab, and press Enter: the temporary file
+is deleted.
+
+- Use a printer you trust: printer queues and "print to PDF" into iCloud
+  can keep a copy.
+- Store the sheet somewhere safe and away from the droplet (a safe, or with
+  family). Anyone holding it can decrypt your backups.
+- Test it once: scan it back
+  (`zbarimg --raw -q photo.jpg > key.txt`), then check
+  `age-keygen -y key.txt` matches the fingerprint on the sheet.
+- If you change the key, print a new sheet and destroy the old one.
+  Backups made with the old key still need the old key until they expire.
 
 ### 4. Install on the droplet
 
