@@ -32,9 +32,16 @@
         widget:
           type: traefik
           url: https://traefik.{{HOMEPAGE_VAR_DOMAIN}}
+    - Cockpit:
+        icon: cockpit.png
+        href: https://cockpit.{{HOMEPAGE_VAR_DOMAIN}}
+        description: Host admin (runs natively, not in Docker)
+        siteMonitor: https://cockpit.{{HOMEPAGE_VAR_DOMAIN}}
     - Off-site backup:
         icon: mdi-cloud-lock
-        description: Weekly encrypted backup to S3 (Object Lock)
+        # Opens the service in Cockpit: press Start to back up now.
+        href: https://cockpit.{{HOMEPAGE_VAR_DOMAIN}}/system/services#/s3-backup.service
+        description: Weekly encrypted backup to S3 · click to back up now
         server: local-docker
         container: backup-status
         widget:

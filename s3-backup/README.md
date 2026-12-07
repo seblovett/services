@@ -310,7 +310,11 @@ systemctl list-timers s3-backup.timer
 ```
 
 Logs go to the journal (`journalctl -u s3-backup`). To run one now:
-`sudo systemctl start s3-backup`.
+`sudo systemctl start s3-backup`, or click the **Off-site backup** tile on
+Homepage. It opens the service in Cockpit: turn on administrative access
+if Cockpit shows "Limited access", then press **Start**. Cockpit's page also
+shows the log and the timer. Starting it while a backup is already running
+does nothing.
 
 Homepage: from the `services` folder:
 

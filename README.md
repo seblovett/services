@@ -634,7 +634,9 @@ Backups are handled by [`s3-backup/`](s3-backup/README.md): a weekly,
 encrypted, full backup of `/mnt/vol_share_seblo` (app data **and** the Samba
 share) to an S3 bucket in London with **Object Lock**. The droplet's keys can
 only upload, so even someone with root on the droplet can't read, change or
-delete existing backups. Status shows on Homepage (**Off-site backup** tile).
+delete existing backups. Status shows on Homepage (**Off-site backup** tile);
+clicking the tile opens the service in Cockpit, where **Start** runs a backup
+now.
 
 Full setup, restore and disaster-recovery steps:
 [s3-backup/README.md](s3-backup/README.md).
