@@ -14,6 +14,10 @@ internet is UDP 51820 (WireGuard).
 | Traefik dashboard | `https://traefik.<domain>` | `traefik` | (internal) |
 | Cockpit (host admin) | `https://cockpit.<domain>` | none (runs natively on the host) | 9090 on `172.20.0.1` |
 | Samba (file share) | `\\nas.<domain>\Storage` (SMB, not HTTP; no Traefik) | `samba` | 445 on `172.20.0.11` |
+| dufs (read-only web view of the share) | `https://share.<domain>` | `dufs` | 5000 |
+| LubeLogger (vehicle log) | `https://cars.<domain>` | `lubelogger` | 8080 |
+| Karakeep (bookmarks) | `https://bookmarks.<domain>` | `karakeep` (+ `karakeep-chrome`, `karakeep-meilisearch`) | 3000 |
+| Grocy (groceries / household) | `https://grocy.<domain>` | `grocy` | 80 |
 
 > Keep this table up to date if you rename a subdomain (see
 > [Changing a subdomain](#changing-a-subdomain)).
@@ -51,13 +55,17 @@ internet is UDP 51820 (WireGuard).
    │   ┌────────────── Docker network "proxy" (172.20.0.0/24) ─────┐ │
    │   │                                                           │ │
    │   │   traefik (172.20.0.10)  ── routes by hostname ──►        │ │
-   │   │        homepage · actual · partdb · wg-easy UI            │ │
+   │   │        homepage · actual · partdb · wg-easy UI · dufs     │ │
+   │   │        lubelogger · karakeep · grocy                      │ │
    │   │   samba (172.20.0.11)  ◄── direct on 445, not via Traefik │ │
    │   └───────────────────────────────────────────────────────────┘ │
    │                                                                 │
    │   ┌─── Docker network "socket" (internal, no internet) ───┐     │
    │   │   socket-proxy ◄── traefik, homepage (read-only API)  │     │
    │   └───────────────────────────────────────────────────────┘     │
+   │                                                                 │
+   │   karakeep ──► karakeep-meilisearch  ("karakeep", internal)     │
+   │   karakeep ──► karakeep-chrome ──► internet  ("karakeep-crawl") │
    │                                                                 │
    │   cockpit (native, runs on the host, not in Docker)             │
    │        listens on 172.20.0.1:9090 ◄── traefik (file provider)   │
@@ -115,7 +123,10 @@ services/
     ├── wg-easy/           # WireGuard keys, clients, wg-easy database
     ├── traefik/           # acme.json (certificates)
     ├── partdb/            # uploads/, public_media/, db/ (SQLite)
-    └── actual/            # Actual Budget server files and budgets
+    ├── actual/            # Actual Budget server files and budgets
+    ├── lubelogger/        # data/ (LiteDB, uploads), keys/ (login cookie keys)
+    ├── karakeep/          # data/ (SQLite, assets), meilisearch/ (search index)
+    └── grocy/             # config, SQLite database
 ```
 
 The Samba share's files live **outside** this folder, at `/srv/samba` on the
@@ -136,6 +147,9 @@ Cockpit's own configuration lives on the host, outside this folder (see
 | `WG_ADMIN_USER` / `WG_ADMIN_PASSWORD` | Initial wg-easy login (first start only) |
 | `TZ` | Timezone for Part-DB and Homepage |
 | `CURRENCY` | Part-DB base currency |
+| `KARAKEEP_NEXTAUTH_SECRET` | Karakeep login session secret (random) |
+| `KARAKEEP_MEILI_MASTER_KEY` | Key shared by Karakeep and its Meilisearch (random) |
+| `KARAKEEP_DISABLE_SIGNUPS` | `true` once your own Karakeep account exists |
 
 ---
 
@@ -167,6 +181,8 @@ Plain HTTP (port 80) is redirected to HTTPS by Traefik globally.
 |---|---|---|
 | `proxy` | `172.20.0.0/24` | Traefik and every web service; VPN traffic enters here |
 | `socket` | (auto) | `internal: true`; only connects the socket proxy to its clients |
+| `karakeep` | (auto) | `internal: true`; Karakeep ↔ its Meilisearch |
+| `karakeep-crawl` | (auto) | Karakeep ↔ its headless Chrome; has internet access, not on `proxy` |
 | WireGuard | `10.8.0.0/24` | VPN client addresses (wg-easy default) |
 
 Address allocation in `proxy`:
@@ -386,6 +402,86 @@ hostname to route on (it's TCP 445, no SNI), so it bypasses Traefik entirely.
 - **Check the config** after editing `smb.conf`:
   `docker exec samba testparm -s`
 
+### dufs (read-only web view of the share)
+
+A web page for browsing the Samba share and downloading single files (or a
+folder as a `.zip`), without SSH or syncing the whole share. It has a search
+box too.
+
+- Image: `sigoden/dufs:v0.47.0` (pinned), at `https://share.<domain>` via
+  Traefik. No published ports.
+- **No login.** The VPN is the only gate, so every device with a VPN client
+  config can read the whole share. This is different from Samba, which needs
+  an SMB login. To add a password later, see dufs's `--auth` option.
+- **Read-only, three ways.** Each one would stop writes even if the others
+  failed:
+  1. dufs only accepts uploads, deletes or moves when started with
+     `--allow-upload` / `--allow-delete` (or `--allow-all`). None are set.
+  2. The share is mounted `:ro` at `/srv`, so the kernel refuses writes.
+  3. It runs as `65534:1100` (`nobody`, in the share's group). The share is
+     `2770`/`660` and owned by `1100:1100`, so group membership gives read
+     access and nothing else is owned by the process. The container also has
+     a read-only root filesystem, no capabilities and `no-new-privileges`.
+- **Options** are the `command:` flags in `docker-compose.yml`:
+  `--allow-search`, `--allow-archive` (folder zips, built on the fly) and
+  `--hidden=.DS_Store,._*` (macOS clutter). Symlinks that point outside the
+  share are not followed (no `--allow-symlink`).
+- **Stateless:** no config files or database, so nothing to back up.
+- It also answers WebDAV, read-only for the same reasons, so
+  `https://share.<domain>` can be mounted in Finder (Go → Connect to Server)
+  or Explorer as a read-only drive.
+- A file that isn't group-readable (mode `600`, e.g. some old `._*` files) is
+  hidden from listings or gives "forbidden". `sync.sh` sets `660` on
+  everything it copies.
+
+### LubeLogger (vehicle log)
+
+- Image: `ghcr.io/hargata/lubelogger:latest`, data in `data/lubelogger/`
+  (`data/` holds the LiteDB database and uploaded documents; `keys/` holds
+  the ASP.NET keys that sign login cookies, so logins survive restarts).
+- `LC_ALL` / `LANG` are `en_GB.UTF-8`, which sets £ and dd/mm/yyyy.
+- **Login is off by default.** Open Settings → *Enable Authentication* and
+  set a username and password on first visit.
+
+### Karakeep (bookmarks)
+
+Three containers:
+
+- `karakeep` (`ghcr.io/karakeep-app/karakeep:release`): the app, the only
+  one on the `proxy` network. Data (SQLite, saved pages, screenshots) in
+  `data/karakeep/data/`.
+- `karakeep-chrome` (`ghcr.io/karakeep-app/karakeep-chrome:release`):
+  headless Chrome that fetches each bookmarked page for screenshots and
+  archived content. It's on its own `karakeep-crawl` network, which has
+  internet access but **not** the `proxy` network, so bookmarking an
+  internal URL (e.g. `http://partdb`) can't make Chrome reach other services.
+- `karakeep-meilisearch` (`getmeili/meilisearch:v1.55.0`, pinned): the
+  full-text search index, in `data/karakeep/meilisearch/`, on the internal
+  `karakeep` network only. The index can be rebuilt from Karakeep's data
+  (Admin → Background jobs → reindex), so it isn't precious.
+- Needs `KARAKEEP_NEXTAUTH_SECRET` and `KARAKEEP_MEILI_MASTER_KEY` in `.env`
+  (`docker compose` refuses to start without them). Generate each with
+  `openssl rand -base64 36 | tr -dc 'A-Za-z0-9'`.
+- **Signups:** the first account created is the admin. After that, set
+  `KARAKEEP_DISABLE_SIGNUPS=true` in `.env` and `docker compose up -d
+  karakeep`, otherwise any VPN device can register.
+- **Memory:** Chrome and Meilisearch are the heaviest containers in the
+  stack (several hundred MB together). Check `docker stats` after starting.
+- AI auto-tagging (`OPENAI_API_KEY` / `OLLAMA_BASE_URL`) is not set up.
+- **Upgrading Meilisearch:** bump the tag deliberately, to the version
+  Karakeep's own `docker-compose.yml` uses. If it won't start on the old
+  index, stop it, delete `data/karakeep/meilisearch/`, start it, and
+  reindex from Karakeep's admin page.
+
+### Grocy (groceries / household)
+
+- Image: `lscr.io/linuxserver/grocy:latest`, data in `data/grocy/`.
+- **Default login is `admin` / `admin`.** Change it on first visit (user
+  menu → Change password), or create your own user and delete `admin`.
+- Currency, locale and other server settings live in
+  `data/grocy/data/config.php` (e.g. `Setting('CURRENCY', 'GBP');`).
+  Restart the container after editing it.
+
 ### Cockpit (host admin UI)
 
 The one service that does **not** run in Docker. Cockpit is a web UI for
@@ -494,7 +590,8 @@ For rebuilding from scratch (e.g. on a new droplet).
 5. **Connect** and open the service URLs. The first certificate can take a
    minute or two to issue.
 6. **App setup:** set the Actual server password; log in to Part-DB with the
-   password from its logs and change it.
+   password from its logs and change it. (LubeLogger, Karakeep and Grocy
+   are in step 10.)
 7. **Cockpit (host admin):** `sudo apt install cockpit`, then create the
    override, `cockpit.conf` and `traefik-dynamic/cockpit.yml` described in
    [Cockpit](#cockpit-host-admin-ui). These are the only parts of the
@@ -512,6 +609,15 @@ For rebuilding from scratch (e.g. on a new droplet).
    directory with that name instead. Then add the Cloudflare record
    `A nas → 172.20.0.11` (DNS only) and test from a VPN-connected device (see
    [Samba](#samba-file-share)).
+
+9. **dufs (web view of the share):** needs nothing beyond step 8:
+   `docker compose up -d dufs`, then open `https://share.<domain>`.
+
+10. **LubeLogger, Karakeep, Grocy:** add the `KARAKEEP_*` values to `.env`
+    (see [Karakeep](#karakeep-bookmarks)), `docker compose up -d`, then:
+    enable authentication in LubeLogger's Settings; create your Karakeep
+    account and set `KARAKEEP_DISABLE_SIGNUPS=true`; change Grocy's
+    `admin` / `admin` password and set its currency in `config.php`.
 
 When restoring from a backup instead, put `data/`, `homepage/` and `samba/` back
 before step 3. Existing VPN clients keep working if `data/wg-easy/` is
@@ -603,7 +709,9 @@ Back up first. Check release notes for breaking changes, especially wg-easy
 (pinned to major version 15) and Traefik (pinned to v3). Samba is pinned to an
 exact version (`dockurr/samba:4.22.6`), so `docker compose pull` won't update
 it: bump the tag in `docker-compose.yml` yourself, now and then, to pick up
-Samba security fixes. Part-DB migrates
+Samba security fixes. dufs is pinned the same way (`sigoden/dufs:v0.47.0`),
+and so is Karakeep's Meilisearch (see [Karakeep](#karakeep-bookmarks) before
+bumping it). Part-DB migrates
 its database automatically on start. Cockpit isn't a container; it updates
 with the host (`sudo apt upgrade`).
 
@@ -790,6 +898,15 @@ Check `TRUSTED_PROXIES` covers the `proxy` subnet.
   `proxy` network, i.e. through the VPN, and `smb.conf` has no guest access
   and allows only the proxy subnet. Treat the `users.conf` passwords like
   any other secret.
+- **dufs** (`share.<domain>`) has no login, so anyone on the VPN can read
+  the whole share. Keep it read-only: never add `--allow-upload`,
+  `--allow-delete` or `--allow-all`, and keep the share mounted `:ro`.
+- **LubeLogger** has no login until you enable it, and **Grocy** starts
+  with `admin` / `admin`. Set both up straight away (anyone on the VPN can
+  reach them).
+- **Karakeep** lets anyone sign up until `KARAKEEP_DISABLE_SIGNUPS=true`.
+  Its headless Chrome fetches arbitrary URLs from the internet, so it is
+  kept off the `proxy` network; don't add it there.
 - Consider restricting SSH to key-only auth (and ideally to known IPs).
 - `.env`, `samba/users.conf`, `/etc/s3-backup/`, `data/wg-easy/` and `data/traefik/acme.json` contain secrets. Keep
   them out of git and out of unencrypted backups.

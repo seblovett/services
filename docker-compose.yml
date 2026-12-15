@@ -17,6 +17,14 @@ networks:
   backupstatus:
     name: backupstatus
     internal: true               # only homepage <-> backup-status
+  karakeep:
+    name: karakeep
+    internal: true               # only karakeep <-> its meilisearch
+  karakeep-crawl:
+    name: karakeep-crawl         # karakeep <-> headless Chrome. NOT internal:
+                                 # Chrome needs the internet to fetch pages,
+                                 # but it is kept off the proxy network so a
+                                 # bookmarked URL can't reach internal services
 
 services:
 
@@ -219,3 +227,139 @@ services:
       proxy:
         ipv4_address: 172.20.0.11
     # Intentionally no "ports:" section
+
+  # --------------------------------------------------------------------- dufs
+  # Read-only web view of the Samba share at share.<domain>, for grabbing
+  # single files without SSH or a full sync. No login: the VPN is the gate.
+  # Read-only three ways: dufs only allows uploads/deletes when given
+  # --allow-upload/--allow-delete (it isn't), the share is mounted :ro, and
+  # the process is an unprivileged user with only group read on the share.
+  # Stateless: no database or config to back up.
+  dufs:
+    image: sigoden/dufs:v0.47.0
+    container_name: dufs
+    restart: unless-stopped
+    command:
+      - /srv
+      - --bind=0.0.0.0
+      - --port=5000
+      - --allow-search              # search box
+      - --allow-archive             # download a folder as .zip
+      - --hidden=.DS_Store,._*      # macOS clutter
+    user: "65534:1100"              # nobody, in the share's group (GID 1100)
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /mnt/vol_share_seblo/share:/srv:ro
+    networks:
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.dufs.rule=Host(`share.${DOMAIN}`)
+      - traefik.http.routers.dufs.entrypoints=websecure
+      - traefik.http.services.dufs.loadbalancer.server.port=5000
+
+  # --------------------------------------------------------------- LubeLogger
+  # Vehicle maintenance and fuel log. Login is OFF until enabled in its
+  # Settings page (see README).
+  lubelogger:
+    image: ghcr.io/hargata/lubelogger:latest
+    container_name: lubelogger
+    restart: unless-stopped
+    environment:
+      - LC_ALL=en_GB.UTF-8       # £ and dd/mm/yyyy
+      - LANG=en_GB.UTF-8
+    volumes:
+      - /mnt/vol_share_seblo/data/lubelogger/data:/App/data
+      - /mnt/vol_share_seblo/data/lubelogger/keys:/root/.aspnet/DataProtection-Keys
+    networks:
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.lubelogger.rule=Host(`cars.${DOMAIN}`)
+      - traefik.http.routers.lubelogger.entrypoints=websecure
+      - traefik.http.services.lubelogger.loadbalancer.server.port=8080
+
+  # ------------------------------------------------------------------ Karakeep
+  # Bookmark / read-later manager. Three containers: the app, a headless
+  # Chrome that crawls bookmarked pages, and Meilisearch for full-text search.
+  # Only the app is on the proxy network.
+  karakeep:
+    image: ghcr.io/karakeep-app/karakeep:release
+    container_name: karakeep
+    restart: unless-stopped
+    depends_on:
+      - karakeep-meilisearch
+      - karakeep-chrome
+    environment:
+      - NEXTAUTH_URL=https://bookmarks.${DOMAIN}
+      - NEXTAUTH_SECRET=${KARAKEEP_NEXTAUTH_SECRET:?set KARAKEEP_NEXTAUTH_SECRET in .env}
+      - MEILI_MASTER_KEY=${KARAKEEP_MEILI_MASTER_KEY:?set KARAKEEP_MEILI_MASTER_KEY in .env}
+      - MEILI_ADDR=http://karakeep-meilisearch:7700
+      - BROWSER_WEB_URL=http://karakeep-chrome:9222
+      - DATA_DIR=/data           # don't change (Karakeep requirement)
+      # Set to true in .env once your own account exists
+      - DISABLE_SIGNUPS=${KARAKEEP_DISABLE_SIGNUPS:-false}
+    volumes:
+      - /mnt/vol_share_seblo/data/karakeep/data:/data
+    networks:
+      - proxy
+      - karakeep
+      - karakeep-crawl
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.karakeep.rule=Host(`bookmarks.${DOMAIN}`)
+      - traefik.http.routers.karakeep.entrypoints=websecure
+      - traefik.http.services.karakeep.loadbalancer.server.port=3000
+
+  karakeep-chrome:
+    image: ghcr.io/karakeep-app/karakeep-chrome:release
+    container_name: karakeep-chrome
+    restart: unless-stopped
+    init: true
+    command:
+      - --disable-gpu
+      - --disable-dev-shm-usage
+      - --hide-scrollbars
+      - --disable-blink-features=AutomationControlled
+      - --window-size=1440,900
+    networks:
+      - karakeep-crawl
+
+  karakeep-meilisearch:
+    # Pinned: Meilisearch's on-disk format changes between versions, so bump
+    # this deliberately (see README), never via a floating tag.
+    image: getmeili/meilisearch:v1.55.0
+    container_name: karakeep-meilisearch
+    restart: unless-stopped
+    environment:
+      - MEILI_NO_ANALYTICS=true
+      - MEILI_MASTER_KEY=${KARAKEEP_MEILI_MASTER_KEY:?set KARAKEEP_MEILI_MASTER_KEY in .env}
+    volumes:
+      - /mnt/vol_share_seblo/data/karakeep/meilisearch:/meili_data
+    networks:
+      - karakeep
+
+  # --------------------------------------------------------------------- Grocy
+  # Groceries, stock and household management. Default login admin/admin:
+  # change it on first visit.
+  grocy:
+    image: lscr.io/linuxserver/grocy:latest
+    container_name: grocy
+    restart: unless-stopped
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ}
+    volumes:
+      - /mnt/vol_share_seblo/data/grocy:/config
+    networks:
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.grocy.rule=Host(`grocy.${DOMAIN}`)
+      - traefik.http.routers.grocy.entrypoints=websecure
+      - traefik.http.services.grocy.loadbalancer.server.port=80

@@ -11,10 +11,34 @@
         description: Electronic parts inventory
         server: local-docker
         container: partdb
+    - LubeLogger:
+        icon: lubelogger.png
+        href: https://cars.{{HOMEPAGE_VAR_DOMAIN}}
+        description: Vehicle maintenance and fuel log
+        server: local-docker
+        container: lubelogger
+    - Karakeep:
+        icon: karakeep.png
+        href: https://bookmarks.{{HOMEPAGE_VAR_DOMAIN}}
+        description: Bookmarks and read-later
+        server: local-docker
+        container: karakeep
+    - Grocy:
+        icon: grocy.png
+        href: https://grocy.{{HOMEPAGE_VAR_DOMAIN}}
+        description: Groceries, stock and household
+        server: local-docker
+        container: grocy
     - Samba Share:
         icon: samba-server.png
         href: smb://nas.seblovett.co.uk/Storage
         description: Samba server file share
+    - Share (web):
+        icon: mdi-folder-search
+        href: https://share.{{HOMEPAGE_VAR_DOMAIN}}
+        description: Read-only browser for the share · download single files
+        server: local-docker
+        container: dufs
 
 - Infrastructure:
     - WireGuard:
