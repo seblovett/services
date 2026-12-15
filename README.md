@@ -16,7 +16,6 @@ internet is UDP 51820 (WireGuard).
 | Samba (file share) | `\\nas.<domain>\Storage` (SMB, not HTTP; no Traefik) | `samba` | 445 on `172.20.0.11` |
 | dufs (read-only web view of the share) | `https://share.<domain>` | `dufs` | 5000 |
 | LubeLogger (vehicle log) | `https://cars.<domain>` | `lubelogger` | 8080 |
-| Karakeep (bookmarks) | `https://bookmarks.<domain>` | `karakeep` (+ `karakeep-chrome`, `karakeep-meilisearch`) | 3000 |
 | Grocy (groceries / household) | `https://grocy.<domain>` | `grocy` | 80 |
 
 > Keep this table up to date if you rename a subdomain (see
@@ -56,16 +55,13 @@ internet is UDP 51820 (WireGuard).
    │   │                                                           │ │
    │   │   traefik (172.20.0.10)  ── routes by hostname ──►        │ │
    │   │        homepage · actual · partdb · wg-easy UI · dufs     │ │
-   │   │        lubelogger · karakeep · grocy                      │ │
+   │   │        lubelogger · grocy                                 │ │
    │   │   samba (172.20.0.11)  ◄── direct on 445, not via Traefik │ │
    │   └───────────────────────────────────────────────────────────┘ │
    │                                                                 │
    │   ┌─── Docker network "socket" (internal, no internet) ───┐     │
    │   │   socket-proxy ◄── traefik, homepage (read-only API)  │     │
    │   └───────────────────────────────────────────────────────┘     │
-   │                                                                 │
-   │   karakeep ──► karakeep-meilisearch  ("karakeep", internal)     │
-   │   karakeep ──► karakeep-chrome ──► internet  ("karakeep-crawl") │
    │                                                                 │
    │   cockpit (native, runs on the host, not in Docker)             │
    │        listens on 172.20.0.1:9090 ◄── traefik (file provider)   │
@@ -125,7 +121,6 @@ services/
     ├── partdb/            # uploads/, public_media/, db/ (SQLite)
     ├── actual/            # Actual Budget server files and budgets
     ├── lubelogger/        # data/ (LiteDB, uploads), keys/ (login cookie keys)
-    ├── karakeep/          # data/ (SQLite, assets), meilisearch/ (search index)
     └── grocy/             # config, SQLite database
 ```
 
@@ -147,9 +142,6 @@ Cockpit's own configuration lives on the host, outside this folder (see
 | `WG_ADMIN_USER` / `WG_ADMIN_PASSWORD` | Initial wg-easy login (first start only) |
 | `TZ` | Timezone for Part-DB and Homepage |
 | `CURRENCY` | Part-DB base currency |
-| `KARAKEEP_NEXTAUTH_SECRET` | Karakeep login session secret (random) |
-| `KARAKEEP_MEILI_MASTER_KEY` | Key shared by Karakeep and its Meilisearch (random) |
-| `KARAKEEP_DISABLE_SIGNUPS` | `true` once your own Karakeep account exists |
 
 ---
 
@@ -182,8 +174,6 @@ Plain HTTP (port 80) is redirected to HTTPS by Traefik globally.
 | `proxy` | `172.20.0.0/24` | Traefik and every web service; VPN traffic enters here |
 | `socket` | `172.20.1.0/24` | `internal: true`; only connects the socket proxy to its clients |
 | `backupstatus` | `172.20.2.0/24` | `internal: true`; Homepage ↔ backup-status |
-| `karakeep` | `172.20.3.0/24` | `internal: true`; Karakeep ↔ its Meilisearch |
-| `karakeep-crawl` | `172.20.4.0/24` | Karakeep ↔ its headless Chrome; has internet access, not on `proxy` |
 | WireGuard | `10.8.0.0/24` | VPN client addresses (wg-easy default) |
 
 Address allocation in `proxy`:
@@ -219,7 +209,7 @@ take `172.20.0.0/16`, and `proxy` then fails with `networks have overlapping
 IPv4`. Pinning the others to `/24`s inside `172.20.0.0/16` stops Docker
 from ever allocating that `/16`. VPN clients only route `172.20.0.0/24`, so
 they can't reach the other networks. **Give any new network its own `/24`
-(next free: `172.20.5.0/24`).**
+(next free: `172.20.3.0/24`).**
 
 > **Changing the subnet** (e.g. if your home LAN also uses `172.20.x.x`):
 > update all of these together:
@@ -454,36 +444,6 @@ box too.
 - **Login is off by default.** Open Settings → *Enable Authentication* and
   set a username and password on first visit.
 
-### Karakeep (bookmarks)
-
-Three containers:
-
-- `karakeep` (`ghcr.io/karakeep-app/karakeep:release`): the app, the only
-  one on the `proxy` network. Data (SQLite, saved pages, screenshots) in
-  `data/karakeep/data/`.
-- `karakeep-chrome` (`ghcr.io/karakeep-app/karakeep-chrome:release`):
-  headless Chrome that fetches each bookmarked page for screenshots and
-  archived content. It's on its own `karakeep-crawl` network, which has
-  internet access but **not** the `proxy` network, so bookmarking an
-  internal URL (e.g. `http://partdb`) can't make Chrome reach other services.
-- `karakeep-meilisearch` (`getmeili/meilisearch:v1.55.0`, pinned): the
-  full-text search index, in `data/karakeep/meilisearch/`, on the internal
-  `karakeep` network only. The index can be rebuilt from Karakeep's data
-  (Admin → Background jobs → reindex), so it isn't precious.
-- Needs `KARAKEEP_NEXTAUTH_SECRET` and `KARAKEEP_MEILI_MASTER_KEY` in `.env`
-  (`docker compose` refuses to start without them). Generate each with
-  `openssl rand -base64 36 | tr -dc 'A-Za-z0-9'`.
-- **Signups:** the first account created is the admin. After that, set
-  `KARAKEEP_DISABLE_SIGNUPS=true` in `.env` and `docker compose up -d
-  karakeep`, otherwise any VPN device can register.
-- **Memory:** Chrome and Meilisearch are the heaviest containers in the
-  stack (several hundred MB together). Check `docker stats` after starting.
-- AI auto-tagging (`OPENAI_API_KEY` / `OLLAMA_BASE_URL`) is not set up.
-- **Upgrading Meilisearch:** bump the tag deliberately, to the version
-  Karakeep's own `docker-compose.yml` uses. If it won't start on the old
-  index, stop it, delete `data/karakeep/meilisearch/`, start it, and
-  reindex from Karakeep's admin page.
-
 ### Grocy (groceries / household)
 
 - Image: `lscr.io/linuxserver/grocy:latest`, data in `data/grocy/`.
@@ -601,8 +561,8 @@ For rebuilding from scratch (e.g. on a new droplet).
 5. **Connect** and open the service URLs. The first certificate can take a
    minute or two to issue.
 6. **App setup:** set the Actual server password; log in to Part-DB with the
-   password from its logs and change it. (LubeLogger, Karakeep and Grocy
-   are in step 10.)
+   password from its logs and change it. (LubeLogger and Grocy are in
+   step 10.)
 7. **Cockpit (host admin):** `sudo apt install cockpit`, then create the
    override, `cockpit.conf` and `traefik-dynamic/cockpit.yml` described in
    [Cockpit](#cockpit-host-admin-ui). These are the only parts of the
@@ -624,10 +584,8 @@ For rebuilding from scratch (e.g. on a new droplet).
 9. **dufs (web view of the share):** needs nothing beyond step 8:
    `docker compose up -d dufs`, then open `https://share.<domain>`.
 
-10. **LubeLogger, Karakeep, Grocy:** add the `KARAKEEP_*` values to `.env`
-    (see [Karakeep](#karakeep-bookmarks)), `docker compose up -d`, then:
-    enable authentication in LubeLogger's Settings; create your Karakeep
-    account and set `KARAKEEP_DISABLE_SIGNUPS=true`; change Grocy's
+10. **LubeLogger, Grocy:** `docker compose up -d`, then enable
+    authentication in LubeLogger's Settings, and change Grocy's
     `admin` / `admin` password and set its currency in `config.php`.
 
 When restoring from a backup instead, put `data/`, `homepage/` and `samba/` back
@@ -720,9 +678,7 @@ Back up first. Check release notes for breaking changes, especially wg-easy
 (pinned to major version 15) and Traefik (pinned to v3). Samba is pinned to an
 exact version (`dockurr/samba:4.22.6`), so `docker compose pull` won't update
 it: bump the tag in `docker-compose.yml` yourself, now and then, to pick up
-Samba security fixes. dufs is pinned the same way (`sigoden/dufs:v0.47.0`),
-and so is Karakeep's Meilisearch (see [Karakeep](#karakeep-bookmarks) before
-bumping it). Part-DB migrates
+Samba security fixes. dufs is pinned the same way (`sigoden/dufs:v0.47.0`). Part-DB migrates
 its database automatically on start. Cockpit isn't a container; it updates
 with the host (`sudo apt upgrade`).
 
@@ -929,9 +885,6 @@ Check `TRUSTED_PROXIES` covers the `proxy` subnet.
 - **LubeLogger** has no login until you enable it, and **Grocy** starts
   with `admin` / `admin`. Set both up straight away (anyone on the VPN can
   reach them).
-- **Karakeep** lets anyone sign up until `KARAKEEP_DISABLE_SIGNUPS=true`.
-  Its headless Chrome fetches arbitrary URLs from the internet, so it is
-  kept off the `proxy` network; don't add it there.
 - Consider restricting SSH to key-only auth (and ideally to known IPs).
 - `.env`, `samba/users.conf`, `/etc/s3-backup/`, `data/wg-easy/` and `data/traefik/acme.json` contain secrets. Keep
   them out of git and out of unencrypted backups.

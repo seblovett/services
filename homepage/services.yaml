@@ -17,12 +17,6 @@
         description: Vehicle maintenance and fuel log
         server: local-docker
         container: lubelogger
-    - Karakeep:
-        icon: karakeep.png
-        href: https://bookmarks.{{HOMEPAGE_VAR_DOMAIN}}
-        description: Bookmarks and read-later
-        server: local-docker
-        container: karakeep
     - Grocy:
         icon: grocy.png
         href: https://grocy.{{HOMEPAGE_VAR_DOMAIN}}

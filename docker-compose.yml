@@ -28,20 +28,6 @@ networks:
     ipam:
       config:
         - subnet: 172.20.2.0/24
-  karakeep:
-    name: karakeep
-    internal: true               # only karakeep <-> its meilisearch
-    ipam:
-      config:
-        - subnet: 172.20.3.0/24
-  karakeep-crawl:
-    name: karakeep-crawl         # karakeep <-> headless Chrome. NOT internal:
-                                 # Chrome needs the internet to fetch pages,
-                                 # but it is kept off the proxy network so a
-                                 # bookmarked URL can't reach internal services
-    ipam:
-      config:
-        - subnet: 172.20.4.0/24
 
 services:
 
@@ -299,66 +285,6 @@ services:
       - traefik.http.routers.lubelogger.rule=Host(`cars.${DOMAIN}`)
       - traefik.http.routers.lubelogger.entrypoints=websecure
       - traefik.http.services.lubelogger.loadbalancer.server.port=8080
-
-  # ------------------------------------------------------------------ Karakeep
-  # Bookmark / read-later manager. Three containers: the app, a headless
-  # Chrome that crawls bookmarked pages, and Meilisearch for full-text search.
-  # Only the app is on the proxy network.
-  karakeep:
-    image: ghcr.io/karakeep-app/karakeep:release
-    container_name: karakeep
-    restart: unless-stopped
-    depends_on:
-      - karakeep-meilisearch
-      - karakeep-chrome
-    environment:
-      - NEXTAUTH_URL=https://bookmarks.${DOMAIN}
-      - NEXTAUTH_SECRET=${KARAKEEP_NEXTAUTH_SECRET:?set KARAKEEP_NEXTAUTH_SECRET in .env}
-      - MEILI_MASTER_KEY=${KARAKEEP_MEILI_MASTER_KEY:?set KARAKEEP_MEILI_MASTER_KEY in .env}
-      - MEILI_ADDR=http://karakeep-meilisearch:7700
-      - BROWSER_WEB_URL=http://karakeep-chrome:9222
-      - DATA_DIR=/data           # don't change (Karakeep requirement)
-      # Set to true in .env once your own account exists
-      - DISABLE_SIGNUPS=${KARAKEEP_DISABLE_SIGNUPS:-false}
-    volumes:
-      - /mnt/vol_share_seblo/data/karakeep/data:/data
-    networks:
-      - proxy
-      - karakeep
-      - karakeep-crawl
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.karakeep.rule=Host(`bookmarks.${DOMAIN}`)
-      - traefik.http.routers.karakeep.entrypoints=websecure
-      - traefik.http.services.karakeep.loadbalancer.server.port=3000
-
-  karakeep-chrome:
-    image: ghcr.io/karakeep-app/karakeep-chrome:release
-    container_name: karakeep-chrome
-    restart: unless-stopped
-    init: true
-    command:
-      - --disable-gpu
-      - --disable-dev-shm-usage
-      - --hide-scrollbars
-      - --disable-blink-features=AutomationControlled
-      - --window-size=1440,900
-    networks:
-      - karakeep-crawl
-
-  karakeep-meilisearch:
-    # Pinned: Meilisearch's on-disk format changes between versions, so bump
-    # this deliberately (see README), never via a floating tag.
-    image: getmeili/meilisearch:v1.55.0
-    container_name: karakeep-meilisearch
-    restart: unless-stopped
-    environment:
-      - MEILI_NO_ANALYTICS=true
-      - MEILI_MASTER_KEY=${KARAKEEP_MEILI_MASTER_KEY:?set KARAKEEP_MEILI_MASTER_KEY in .env}
-    volumes:
-      - /mnt/vol_share_seblo/data/karakeep/meilisearch:/meili_data
-    networks:
-      - karakeep
 
   # --------------------------------------------------------------------- Grocy
   # Groceries, stock and household management. Default login admin/admin:
