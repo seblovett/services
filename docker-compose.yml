@@ -3,6 +3,11 @@
 # Traefik publishes NO host ports: it's only reachable from inside the
 # "proxy" Docker network, which VPN clients are routed into via wg-easy.
 
+# Every network has a pinned subnet. Without one, Docker hands out a whole
+# /16 from its default pool (172.17, 172.18, ...), and whichever network gets
+# created first can take 172.20.0.0/16 and block "proxy" from being created.
+# The others sit inside 172.20.0.0/16 too, so Docker can never allocate that
+# /16 to anything, but outside proxy's /24 (VPN clients only route the /24).
 networks:
   proxy:
     name: proxy
@@ -14,17 +19,29 @@ networks:
   socket:
     name: socket
     internal: true               # no outbound access; only for the socket proxy
+    ipam:
+      config:
+        - subnet: 172.20.1.0/24
   backupstatus:
     name: backupstatus
     internal: true               # only homepage <-> backup-status
+    ipam:
+      config:
+        - subnet: 172.20.2.0/24
   karakeep:
     name: karakeep
     internal: true               # only karakeep <-> its meilisearch
+    ipam:
+      config:
+        - subnet: 172.20.3.0/24
   karakeep-crawl:
     name: karakeep-crawl         # karakeep <-> headless Chrome. NOT internal:
                                  # Chrome needs the internet to fetch pages,
                                  # but it is kept off the proxy network so a
                                  # bookmarked URL can't reach internal services
+    ipam:
+      config:
+        - subnet: 172.20.4.0/24
 
 services:
 

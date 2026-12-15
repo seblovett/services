@@ -180,9 +180,10 @@ Plain HTTP (port 80) is redirected to HTTPS by Traefik globally.
 | Network | Subnet | Purpose |
 |---|---|---|
 | `proxy` | `172.20.0.0/24` | Traefik and every web service; VPN traffic enters here |
-| `socket` | (auto) | `internal: true`; only connects the socket proxy to its clients |
-| `karakeep` | (auto) | `internal: true`; Karakeep ↔ its Meilisearch |
-| `karakeep-crawl` | (auto) | Karakeep ↔ its headless Chrome; has internet access, not on `proxy` |
+| `socket` | `172.20.1.0/24` | `internal: true`; only connects the socket proxy to its clients |
+| `backupstatus` | `172.20.2.0/24` | `internal: true`; Homepage ↔ backup-status |
+| `karakeep` | `172.20.3.0/24` | `internal: true`; Karakeep ↔ its Meilisearch |
+| `karakeep-crawl` | `172.20.4.0/24` | Karakeep ↔ its headless Chrome; has internet access, not on `proxy` |
 | WireGuard | `10.8.0.0/24` | VPN client addresses (wg-easy default) |
 
 Address allocation in `proxy`:
@@ -211,9 +212,19 @@ recreating the network (`docker compose down`, `docker network rm proxy`,
 Traefik (`.10`) and Samba (`.11`) have fixed IPs. Everything else is reached
 by container name.
 
+Why every network has a pinned subnet: a network without one gets a whole
+`/16` from Docker's default pool (`172.17.0.0/16`, `172.18.0.0/16`, ...).
+When the stack is created from scratch, a network made before `proxy` could
+take `172.20.0.0/16`, and `proxy` then fails with `networks have overlapping
+IPv4`. Pinning the others to `/24`s inside `172.20.0.0/16` stops Docker
+from ever allocating that `/16`. VPN clients only route `172.20.0.0/24`, so
+they can't reach the other networks. **Give any new network its own `/24`
+(next free: `172.20.5.0/24`).**
+
 > **Changing the subnet** (e.g. if your home LAN also uses `172.20.x.x`):
 > update all of these together:
-> the `subnet`, `ip_range` and `gateway` in `docker-compose.yml`; Traefik's
+> the `subnet`, `ip_range` and `gateway` in `docker-compose.yml` (and the
+other networks' subnets, if you move away from `172.20.x.x`); Traefik's
 > and Samba's `ipv4_address`; Part-DB's `TRUSTED_PROXIES`; Samba's
 > `hosts allow` in `samba/smb.conf`; Cockpit's `ListenStream`
 > (systemd override) and the URL in `traefik-dynamic/cockpit.yml`; the host
@@ -782,6 +793,20 @@ locked backup.
 ---
 
 ## Troubleshooting
+
+### `failed to create network proxy: ... networks have overlapping IPv4`
+
+Another Docker network already holds an address range that overlaps
+`172.20.0.0/24`. Find it:
+
+```bash
+docker network ls -q | xargs docker network inspect \
+  --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'
+```
+
+If it's one of this stack's networks (from before subnets were pinned),
+`docker compose down`, `docker network rm <name>`, then `docker compose up -d`.
+If it belongs to something else, remove it or move it to another range.
 
 ### `failed to set up container networking: Address already in use`
 
