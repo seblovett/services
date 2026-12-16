@@ -33,6 +33,15 @@
         description: Read-only browser for the share · download single files
         server: local-docker
         container: dufs
+    - Home Assistant:
+        icon: home-assistant
+        href: https://ha.{{HOMEPAGE_VAR_DOMAIN}}
+        description: Home Assistant
+    - House Map:
+        icon: home-assistant
+        href: https://house.{{HOMEPAGE_VAR_DOMAIN}}
+        description: House map control 
+
 
 - Infrastructure:
     - WireGuard:
