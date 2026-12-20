@@ -25,6 +25,7 @@ cat > "$T/bin/aws" <<'EOF'
 set -euo pipefail
 [[ "${1:-}" == --version ]] && { echo "aws-cli/2.30.0 Python/3 Linux"; exit 0; }
 [[ -n "${FAKE_AWS_FAIL:-}" ]] && { echo "simulated AWS failure" >&2; exit 1; }
+[[ -n "${FAKE_AWS_LOG:-}" ]] && echo "$* | config=${AWS_CONFIG_FILE:-}" >> "$FAKE_AWS_LOG"
 svc=$1 op=$2; shift 2
 args=("$@")
 opt() { local n=$1 i; for ((i=0; i<${#args[@]}; i++)); do [[ "${args[$i]}" == "$n" ]] && { echo "${args[$((i+1))]}"; return; }; done; }
@@ -32,7 +33,18 @@ if [[ "$svc $op" == "s3 cp" ]]; then
   src=${args[0]} dst=${args[1]}
   if [[ "$dst" == s3://* ]]; then
     key=${dst#s3://*/}; mkdir -p "$FAKE_S3/$(dirname "$key")"
-    cp "$src" "$FAKE_S3/$key"
+    if [[ "$src" == - ]]; then
+      # Streamed upload. FAKE_AWS_STREAM_FAIL_FIRST=FILE: fail once (FILE marks it done).
+      if [[ -n "${FAKE_AWS_STREAM_FAIL_FIRST:-}" && ! -e "$FAKE_AWS_STREAM_FAIL_FIRST" ]]; then
+        touch "$FAKE_AWS_STREAM_FAIL_FIRST"; head -c 100 >/dev/null; echo "simulated stream failure" >&2; exit 1
+      fi
+      cat > "$FAKE_S3/$key"
+      [[ -n "${FAKE_AWS_CONFIG_COPY:-}" ]] && cp "$AWS_CONFIG_FILE" "$FAKE_AWS_CONFIG_COPY"
+      # What else is on disk in the work folder while uploading? (nothing big)
+      [[ -n "${FAKE_AWS_PROBE:-}" ]] && find "$FAKE_WORK_DIR" -type f -size +4k > "$FAKE_AWS_PROBE"
+    else
+      cp "$src" "$FAKE_S3/$key"
+    fi
     echo "$(opt --storage-class)" > "$FAKE_S3/$key.class"
     echo "$(opt --metadata)" > "$FAKE_S3/$key.meta"
   else
@@ -43,8 +55,8 @@ if [[ "$svc $op" == "s3 cp" ]]; then
 elif [[ "$svc $op" == "s3api list-objects-v2" ]]; then
   prefix=$(opt --prefix)
   [[ -d "$FAKE_S3/$prefix" ]] || { echo None; exit 0; }
-  ( cd "$FAKE_S3" && find "$prefix" -name '*.tar.zst.age' -type f ) | while read -r k; do
-    printf '2026-01-01T00:00:00+00:00\t%s\t%s\t%s\n' "$(wc -c < "$FAKE_S3/$k" | tr -d ' ')" "$(cat "$FAKE_S3/$k.class")" "$k"
+  ( cd "$FAKE_S3" && find "$prefix" \( -name '*.tar.zst.age' -o -name '*.manifest.json' \) -type f ) | while read -r k; do
+    printf '%s\t%s\t%s\t%s\n' "$(basename "$k" | cut -d_ -f1)" "$(wc -c < "$FAKE_S3/$k" | tr -d ' ')" "$(cat "$FAKE_S3/$k.class")" "$k"
   done
 elif [[ "$svc $op" == "s3api head-object" ]]; then
   key=$(opt --key); f="$FAKE_S3/$key"
@@ -92,12 +104,11 @@ if [[ "$rcpt" == age1pq1* && -n "${FAKE_AGE_OLD:-}" ]]; then
   exit 1
 fi
 [[ "$rcpt" == age1invalid ]] && { echo "age: error: malformed recipient" >&2; exit 1; }
-if [[ -n "$out" && -n "${FAKE_AGE_FAIL:-}" ]]; then echo "age: error: simulated failure" >&2; exit 1; fi
-# Record which files exist in the run folder while encrypting (disk-use test).
-if [[ -n "$out" ]]; then
-  { echo "FAKE-AGE v1"; cat "${in:-/dev/stdin}"; } > "$out"
-  # Probe after writing, while still "inside" the encrypt step.
-  if [[ -n "${FAKE_AGE_PROBE:-}" ]]; then ls "$(dirname "$out")" > "$FAKE_AGE_PROBE"; fi
+# FAKE_AGE_FAIL: fail while encrypting real data (not the 4-byte pre-check).
+if [[ -n "${FAKE_AGE_FAIL:-}" ]] && (( $(head -c 1000 "${in:-/dev/stdin}" | wc -c) > 100 )); then
+  echo "age: error: simulated failure" >&2; exit 1
+fi
+if [[ -n "$out" ]]; then { echo "FAKE-AGE v1"; cat "${in:-/dev/stdin}"; } > "$out"
 else echo "FAKE-AGE v1"; cat "${in:-/dev/stdin}"; fi
 EOF
 cat > "$T/bin/age-keygen" <<'EOF'
@@ -164,6 +175,7 @@ STATUS_DIR="$T/state/status"
 ZSTD_LEVEL=3
 EOF
 }
+export FAKE_WORK_DIR="$T/state/work"
 status_field() { sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}$/\1/p" "$T/state/status/status.json"; }
 backup()  { "$ROOT/s3-backup.sh" --config "$T/backup.conf" > "$T/out.log" 2>&1; }
 restore() { "$ROOT/s3-restore.sh" "$@" --bucket test-bucket >> "$T/out.log" 2>&1; }
@@ -174,7 +186,10 @@ check "backup exits 0" backup
 check "status is ok" [ "$(status_field status)" = ok ]
 check "status.json is world-readable" [ -n "$(find "$T/state/status/status.json" -perm -0444)" ]
 check "archive uploaded" [ -n "$(find "$T/s3/backups/testhost" -name '*.tar.zst.age')" ]
-check "manifest uploaded as STANDARD" grep -qx STANDARD "$(find "$T/s3/backups/testhost" -name '*.manifest.json.class')"
+check "archive was streamed (aws s3 cp -)" bash -c "FAKE_AWS_LOG='$T/aws.log' '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1 && grep -q '^s3 cp - s3://test-bucket/backups/testhost/' '$T/aws.log'"
+check "aws gets a low-memory config" bash -c "FAKE_AWS_CONFIG_COPY='$T/aws-config' '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1 && grep -q 'max_concurrent_requests = 2' '$T/aws-config' && grep -q 'preferred_transfer_client = classic' '$T/aws-config'"
+check "manifest records the sha256" grep -q '"archive_sha256": "[0-9a-f]\{64\}"' "$(find "$T/s3/backups/testhost" -name '*.manifest.json' | head -1)"
+check "manifest uploaded as STANDARD" grep -qx STANDARD "$(find "$T/s3/backups/testhost" -name '*.manifest.json.class' | head -1)"
 check "work dir cleaned up" [ -z "$(ls -A "$T/state/work")" ]
 check "list shows archive" bash -c "'$ROOT/s3-restore.sh' list --bucket test-bucket 2>&1 | grep -q testhost"
 check "verify --latest passes" restore verify --latest --identity "$T/identity.txt"
@@ -198,6 +213,10 @@ write_conf STANDARD
 check "AWS failure fails (no retries wait in test)" bash -c "FAKE_AWS_FAIL=1 S3_BACKUP_RETRY_DELAY=0 '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1; [ \$? -eq 1 ]"
 check "status is failed after AWS error" [ "$(status_field status)" = failed ]
 check "work dir cleaned after failure" [ -z "$(ls -A "$T/state/work")" ]
+check "status names the upload failure" grep -q 'upload of archive failed' "$T/state/status/status.json"
+rm -f "$T/failed-once"
+check "a failed streamed upload is retried and succeeds" bash -c "FAKE_AWS_STREAM_FAIL_FIRST='$T/failed-once' S3_BACKUP_RETRY_DELAY=0 '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1"
+check "status is ok after the retry" [ "$(status_field status)" = ok ]
 
 echo "3. Locking"
 exec 8>"$T/state/lock"
@@ -250,19 +269,66 @@ printf 'age-encryption.org/v1\\n-> scrypt xyz\\n' > "$T/identity-pass.txt"
 check "restore: passphrase-protected identity skips the check" bash -c "'$ROOT/s3-restore.sh' verify --latest --identity '$T/identity-pass.txt' --bucket test-bucket 2>&1 | grep -q 'SHA-256 OK'"
 check "restore: classic identity still verifies" restore verify --latest --identity "$T/identity.txt"
 
-echo "9. Single-pass pipeline"
+echo "9. Streaming pipeline"
 rm -rf "$T/s3/backups"; write_conf STANDARD
-check "only the encrypted file is on disk while encrypting" bash -c "FAKE_AGE_PROBE='$T/probe.txt' '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1 && [ \"\$(grep -v -e '^verify\.' -e '^archive\.tar\.zst\.age\$' '$T/probe.txt')\" = '' ] && grep -qx 'archive.tar.zst.age' '$T/probe.txt'"
+check "nothing big is written to disk while uploading" bash -c "FAKE_AWS_PROBE='$T/probe.txt' '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1 && [ -f '$T/probe.txt' ] && [ ! -s '$T/probe.txt' ]"
 check "file count recorded from the in-stream check" grep -q '"file_count": [1-9]' "$(find "$T/s3/backups" -name '*.manifest.json' | head -1)"
 check "single-pass archive restores intact" bash -c "rm -rf '$T/restored2' && '$ROOT/s3-restore.sh' restore --latest --identity '$T/identity.txt' --dest '$T/restored2' --bucket test-bucket >/dev/null 2>&1 && cmp -s '$SRC/share/photos/img.bin' '$T/restored2/vol_share_seblo/share/photos/img.bin'"
 rm -rf "$T/s3/backups"
 check "corrupt compressed stream is caught" bash -c "FAKE_ZSTD_TRUNCATE=1 '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1; [ \$? -eq 1 ]"
 check "status explains the archive check failed" grep -q 'archive check failed' "$T/state/status/status.json"
-check "nothing uploaded after a corrupt stream" [ ! -d "$T/s3/backups" ]
+check "no manifest after a corrupt stream" [ -z "$(find "$T/s3" -name '*.manifest.json' 2>/dev/null)" ]
+check "list marks it incomplete" bash -c "'$ROOT/s3-restore.sh' list --bucket test-bucket 2>&1 | grep -q incomplete"
+check "verify --latest refuses when only incomplete archives exist" bash -c "! '$ROOT/s3-restore.sh' verify --latest --identity '$T/identity.txt' --bucket test-bucket >/dev/null 2>&1"
+check "verify --key of an incomplete archive explains why" bash -c "'$ROOT/s3-restore.sh' verify --key \"\$(cd '$T/s3' && find backups -name '*.tar.zst.age' | head -1)\" --identity '$T/identity.txt' --bucket test-bucket 2>&1 | grep -q 'no manifest'"
+check "good backup after a bad one" backup
+sleep 1
+FAKE_ZSTD_TRUNCATE=1 "$ROOT/s3-backup.sh" --config "$T/backup.conf" >/dev/null 2>&1
+check "--latest skips a newer incomplete archive" restore verify --latest --identity "$T/identity.txt"
 check "age failing mid-stream is caught" bash -c "FAKE_AGE_FAIL=1 '$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1; [ \$? -eq 1 ] && grep -q 'age failed' '$T/state/status/status.json'"
 check "work dir clean after pipeline failures" [ -z "$(ls -A "$T/state/work")" ]
 mkdir -p "$T/state/work/run.leftover"; head -c 100000 /dev/urandom > "$T/state/work/run.leftover/archive.tar.zst"
 check "leftovers from a killed run are removed" bash -c "'$ROOT/s3-backup.sh' --config '$T/backup.conf' >/dev/null 2>&1 && [ ! -e '$T/state/work/run.leftover' ]"
+
+echo "10. Runs that are killed still show as failed"
+write_conf STANDARD
+check "baseline ok" backup
+# A run killed with SIGKILL (OOM, power cut) leaves status "running".
+sed -i.bak 's/"status": "ok"/"status": "running"/' "$T/state/status/status.json"
+check "--mark-interrupted (systemd, OOM) marks it failed" bash -c "SERVICE_RESULT=oom-kill EXIT_CODE=killed EXIT_STATUS=KILL '$ROOT/s3-backup.sh' --config '$T/backup.conf' --mark-interrupted 2>/dev/null"
+check "status is failed" [ "$(status_field status)" = failed ]
+check "message says memory" grep -q 'too much memory' "$T/state/status/status.json"
+check "last good backup kept" [ -n "$(status_field last_success)" ]
+sed -i.bak 's/"status": "failed"/"status": "running"/' "$T/state/status/status.json"
+check "--mark-interrupted boot marks it failed" bash -c "'$ROOT/s3-backup.sh' --config '$T/backup.conf' --mark-interrupted boot 2>/dev/null && grep -q 'server restarted' '$T/state/status/status.json'"
+check "backup again ok" backup
+check "--mark-interrupted leaves a finished run alone" bash -c "SERVICE_RESULT=success '$ROOT/s3-backup.sh' --config '$T/backup.conf' --mark-interrupted 2>/dev/null && grep -q '\"status\": \"ok\"' '$T/state/status/status.json'"
+sed -i.bak 's/"status": "ok"/"status": "running"/' "$T/state/status/status.json"
+python3 -c 'import fcntl, sys, time; f = open(sys.argv[1], "w"); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(30)' "$T/state/lock" &
+lpid=$!; sleep 0.5
+check "--mark-interrupted leaves a run that holds the lock alone" bash -c "'$ROOT/s3-backup.sh' --config '$T/backup.conf' --mark-interrupted boot 2>/dev/null; grep -q '\"status\": \"running\"' '$T/state/status/status.json'"
+kill "$lpid"; wait "$lpid" 2>/dev/null
+# SIGTERM (systemctl stop, shutdown) mid-run: the script reports it itself.
+cat > "$T/bin/slowtar" <<'EOF'
+#!/usr/bin/env bash
+sleep 5; exec tar "$@"
+EOF
+chmod +x "$T/bin/slowtar"
+mkdir -p "$T/slowbin"; ln -sf "$T/bin/slowtar" "$T/slowbin/tar"
+PATH="$T/slowbin:$PATH" "$ROOT/s3-backup.sh" --config "$T/backup.conf" >/dev/null 2>&1 &
+bpid=$!
+for _ in $(seq 1 50); do compgen -G "$T/state/work/run.*/verify.fifo" >/dev/null && break; sleep 0.1; done
+pkill -TERM -P "$bpid" 2>/dev/null; kill -TERM "$bpid" 2>/dev/null
+wait "$bpid"; rc=$?
+check "SIGTERM mid-run exits 1" [ "$rc" -eq 1 ]
+check "SIGTERM mid-run is reported as failed" grep -q 'interrupted by SIGTERM' "$T/state/status/status.json"
+# systemd would now kill whatever is left in the unit's cgroup; do the same.
+for _ in $(seq 1 30); do
+  holders=$(lsof -t "$T/state/lock" 2>/dev/null) || break
+  [[ -n "$holders" ]] || break
+  kill $holders 2>/dev/null; sleep 0.2
+done
+check "--mark-interrupted then names the real cause (timeout)" bash -c "SERVICE_RESULT=timeout '$ROOT/s3-backup.sh' --config '$T/backup.conf' --mark-interrupted 2>/dev/null && grep -q 'TimeoutStartSec' '$T/state/status/status.json'"
 
 echo
 echo "passed: $PASS  failed: $FAIL"

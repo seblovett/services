@@ -12,8 +12,9 @@ they cannot read, change or delete any existing backup.
 | Nobody can delete backups early, not even you | S3 **Object Lock in COMPLIANCE mode**: every upload is locked for `LockDays` (30). Not even the AWS root user can shorten it. |
 | Overwrites don't destroy anything | Versioning: re-uploading a key adds a new version; the old one stays locked. |
 | The server can't read backups | Archives are encrypted with [`age`](https://age-encryption.org) to a public key. The private key is only in your password manager. The upload keys can't download either. |
-| Silent corruption is caught | A SHA-256 of each archive is stored with it; restore refuses a mismatch. The archive is read back fully before upload. |
-| You'll notice when it breaks | Homepage shows status, time since the last good backup, size and the last error. |
+| Silent corruption is caught | A SHA-256 of each archive is stored in its manifest; restore refuses a mismatch. The compressed stream is read back fully as it's made, and the manifest is only uploaded if that passes. |
+| You'll notice when it breaks | Homepage shows status, time since the last good backup and last run, size and the last error, including runs that were killed or cut short by a reboot. |
+| It can't take the server down | It streams to S3 with nothing written to disk, and systemd caps its memory, CPU and disk reads so the containers keep running. |
 | Cost surprises | Optional AWS Budgets email alert. |
 
 ## Files
@@ -21,11 +22,12 @@ they cannot read, change or delete any existing backup.
 | File | Purpose |
 |---|---|
 | `backup-bucket.cfn.yaml` | CloudFormation template: bucket, lock, lifecycle, IAM users, cost alert |
-| `s3-backup.sh` | Runs on the droplet: tar → zstd → age in one pass (with an in-stream archive check) → upload → `status.json` |
+| `s3-backup.sh` | Runs on the droplet: tar → zstd → age → upload, streamed in one pass (with an in-stream archive check) → manifest → `status.json` |
 | `s3-restore.sh` | Runs anywhere with the restore keys + private key: `list`, `verify`, `restore` |
 | `print-key-qr.sh` | Makes a printable paper backup (QR code + text) of the age private key |
 | `backup.conf.example` | Template for `/etc/s3-backup/backup.conf` |
-| `systemd/s3-backup.{service,timer}` | Weekly schedule (Sunday 03:00, catches up if the droplet was off) |
+| `systemd/s3-backup.{service,timer}` | Weekly schedule (Sunday 03:00, catches up if the droplet was off), with resource limits |
+| `systemd/s3-backup-recover.service` | At boot, marks a backup that a reboot cut short as failed |
 | `tests/run-tests.sh` | Offline end-to-end tests with a fake S3 (no AWS needed) |
 
 The Homepage tile and the `backup-status` container are in the main
@@ -37,14 +39,16 @@ The Homepage tile and the `backup-status` container are in the main
 droplet (weekly)                                          AWS eu-west-2
 ────────────────                                          ─────────────
 /mnt/vol_share_seblo
-   │ tar (minus EXCLUDES)
+   │ tar (minus EXCLUDES)          streamed: nothing is written to disk
    ▼
  zstd ──┬──► copy read back: every entry listed (catches a bad archive)
    │    │
-   ▼    
- age -r <public key>  ──► sha256 ──► upload ─────────────► s3://BUCKET/backups/droplet/
-   │                                (writer keys:          20261206T030012Z_vol_share_seblo.tar.zst.age
-   │                                 PutObject only)       20261206T030012Z_vol_share_seblo.manifest.json
+   ▼
+ age -r <public key> ──┬──► sha256 + size
+   │                   ▼
+   │              aws s3 cp - ───────────────────────────► s3://BUCKET/backups/droplet/
+   │              (writer keys: PutObject only)             20261206T030012Z_vol_share_seblo.tar.zst.age
+   │   all checks passed? ──► manifest (sha256, count) ──►  20261206T030012Z_vol_share_seblo.manifest.json
    ▼                                                        │ locked COMPLIANCE 30 days
 /var/lib/s3-backup/status/status.json                       │ expired by lifecycle after ExpireDays
    │                                                        ▼
@@ -54,6 +58,44 @@ backup-status (busybox httpd) ──► Homepage tile          s3-restore.sh (re
 
 Each run is a **full** backup: no incremental chains that one bad link can
 break. At ~5 GB a week that's cheap (see [Cost](#cost)).
+
+The manifest is the **completion marker**. Because the archive is streamed,
+it is already in S3 by the time the in-stream check finishes; if that check
+(or anything else) fails, no manifest is uploaded. `s3-restore.sh list`
+shows such an archive as `incomplete`, `--latest` skips it, and it expires
+like any other backup.
+
+### Resource use
+
+The backup shares a small droplet with the containers, so it's built to stay
+out of their way. An older version wrote the whole encrypted archive to disk
+before uploading; with more containers running, that filled memory with
+page cache and the droplet stalled (no HTTP, SSH or DigitalOcean metrics)
+until it was rebooted. Now:
+
+- **Nothing is written to disk.** The archive streams straight into a
+  multipart upload; the AWS CLI holds at most ~80 MB of parts in memory.
+- **zstd runs on one core** (`-T1`), about 40 MB at level 10.
+- **systemd caps it** (`s3-backup.service`): `MemoryHigh=400M` (the kernel
+  reclaims the backup's own cache and slows it down there, rather than
+  evicting the containers'), `MemoryMax=600M` (a hard stop: the run is
+  killed and shows as FAILED), lowest CPU and IO priority, and disk reads
+  from the data volume limited to 30 MB/s. A backup takes a few minutes
+  longer; that's the trade.
+
+The pipeline needs about 250 MB. To change the limits without editing the
+repo copy: `sudo systemctl edit s3-backup` and add e.g.
+
+```ini
+[Service]
+MemoryHigh=300M
+MemoryMax=500M
+```
+
+Check the droplet's headroom with `free -h`. If `available` is under
+~400 MB with everything running, that's tight for the backup and for the
+containers generally: adding a swap file (free, uses disk) or more RAM
+helps both.
 
 ## Storage class: S3 vs Glacier
 
@@ -236,14 +278,9 @@ aws_access_key_id = AKIA...
 aws_secret_access_key = ...
 ```
 
-**Check the root disk has room.** The encrypted archive is written to
-`/var/lib/s3-backup/work` before upload, in a single pass: nothing
-unencrypted is ever stored. Before starting, the script requires free space
-of at least the size of the folder being backed up (minus `EXCLUDES`) plus
-512 MB, which is always left free for the rest of the system. Compare
-`sudo du -sh /mnt/vol_share_seblo` with `df -h /var/lib`. If the data
-outgrows the disk, the next step is uploading straight from the pipeline
-with no local file at all; ask before resizing the disk.
+No free disk space is needed for the archive: it streams straight to S3.
+Archives up to ~80 GB (compressed) are supported with the 8 MB upload
+parts the script uses.
 
 ### 5. First run
 
@@ -251,7 +288,10 @@ with no local file at all; ask before resizing the disk.
 sudo /root/services/s3-backup/s3-backup.sh --dry-run
 ```
 
-This builds, verifies and encrypts but doesn't upload. Then for real:
+This builds, verifies and encrypts but throws the result away instead of
+uploading. Run as root by hand, it has none of systemd's resource limits;
+to test with them: `sudo systemd-run --wait -p MemoryHigh=400M -p MemoryMax=600M /root/services/s3-backup/s3-backup.sh --dry-run`.
+Then for real:
 
 ```bash
 sudo /root/services/s3-backup/s3-backup.sh
@@ -298,12 +338,14 @@ Expected: `AccessDenied`.
 ### 7. Schedule it and show it on Homepage
 
 ```bash
-sudo cp /root/services/s3-backup/systemd/s3-backup.* /etc/systemd/system/
+sudo cp /root/services/s3-backup/systemd/s3-backup* /etc/systemd/system/
 ```
 
 ```bash
-sudo systemctl daemon-reload && sudo systemctl enable --now s3-backup.timer
+sudo systemctl daemon-reload && sudo systemctl enable --now s3-backup.timer && sudo systemctl enable s3-backup-recover.service
 ```
+
+After pulling changes to these files, run the same two commands again.
 
 ```bash
 systemctl list-timers s3-backup.timer
@@ -323,10 +365,18 @@ docker compose up -d backup-status homepage
 ```
 
 The **Off-site backup** tile (Infrastructure group) shows the status, how long
-ago the last good backup was, its size and the last message. Rules of thumb:
+ago the last good backup and the last run were, its size and the last
+message. Rules of thumb:
 
 - **"Last good backup" older than ~8 days** → a run was missed or failed.
+- **"Last run" older than ~8 days** → the timer isn't firing:
+  `systemctl list-timers s3-backup.timer`.
 - **FAILED** → the Detail line says where; `journalctl -u s3-backup` has more.
+  A run that was killed (out of memory, timeout, stopped) is recorded by the
+  service's `ExecStopPost`; one cut short by a reboot or power cycle is
+  recorded at the next boot by `s3-backup-recover.service`. For the run
+  before a reboot, use `journalctl -u s3-backup -b -1`.
+- **Running** for more than an hour or so → look at `systemctl status s3-backup`.
 - **OK with warnings** → uploaded, but either files changed mid-backup
   (normal for a live SQLite file) or **the file count dropped by more than
   half** since the last run, which could mean deletion or ransomware. Look

@@ -95,6 +95,11 @@
             - field: last_success
               label: Last good backup
               format: relativeDate
+            # When the last run started. "Running" with an old Last run, or
+            # a Last run older than ~8 days, means something is wrong.
+            - field: last_run
+              label: Last run
+              format: relativeDate
             - field: last_size_bytes
               label: Size
               format: bytes

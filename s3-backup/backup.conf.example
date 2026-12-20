@@ -31,13 +31,20 @@ AWS_PROFILE="backup-writer"
 # age PUBLIC key (age1...). The private key is only in your password manager.
 AGE_RECIPIENT="age1changeme"
 
-# Where the encrypted archive is written before upload (on the root disk).
-# Needs free space of about the folder's size (minus EXCLUDES) + 512 MB.
-# Must NOT be inside SOURCE_DIR.
+# Scratch folder for the run's small working files (the archive itself is
+# streamed straight to S3, never written to disk). Must NOT be inside SOURCE_DIR.
 WORK_DIR="/var/lib/s3-backup/work"
 
 # status.json for Homepage. The backup-status container serves this folder.
 STATUS_DIR="/var/lib/s3-backup/status"
 
-# zstd level 1-19; 10 is a good speed/size balance.
+# zstd level 1-19; 10 is a good speed/size balance. Runs on one CPU core.
 ZSTD_LEVEL=10
+
+# Parallel S3 part uploads. Each holds an 8 MB part in memory; 2 is plenty
+# for a weekly job and keeps the AWS CLI small.
+S3_MAX_CONCURRENT_REQUESTS=2
+
+# Tries for the archive upload. A retry re-reads and re-encrypts everything
+# (nothing is kept on disk), after waiting 5 minutes.
+UPLOAD_ATTEMPTS=2

@@ -81,30 +81,42 @@ sha256_of() {
   else shasum -a 256 "$1" | awk '{print $1}'; fi
 }
 
-# Prints "LastModified<TAB>Size<TAB>StorageClass<TAB>Key" for each archive, oldest first.
+# Prints "LastModified<TAB>Size<TAB>StorageClass<TAB>Key<TAB>complete|incomplete"
+# for each archive, oldest first. An archive is complete when its manifest
+# exists: s3-backup.sh uploads the manifest last, and only if every check
+# passed. Archives are streamed straight to S3, so one whose run failed
+# part-way can exist without a manifest; never pick it by default. (Archives
+# outside backups/, e.g. the one-off archive/ uploads, have no manifest.)
 list_archives() {
   local prefix=$PREFIX
   [[ -n "$HOST_FILTER" ]] && prefix="${PREFIX%/}/${HOST_FILTER}/"
   aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$prefix" \
-    --query "Contents[?ends_with(Key, '.tar.zst.age')].[LastModified, Size, StorageClass, Key]" \
-    --output text | grep -v '^None$' | sort || true
+    --query "Contents[?ends_with(Key, '.tar.zst.age') || ends_with(Key, '.manifest.json')].[LastModified, Size, StorageClass, Key]" \
+    --output text | grep -v '^None$' | awk -F'\t' '
+      $4 ~ /\.manifest\.json$/ { m = $4; sub(/\.manifest\.json$/, "", m); has[m] = 1; next }
+      { a[++n] = $0; k = $4; sub(/\.tar\.zst\.age$/, "", k); base[n] = k }
+      END { for (i = 1; i <= n; i++) print a[i] "\t" (base[i] in has ? "complete" : "incomplete") }
+    ' | sort || true
 }
 
 if [[ "$CMD" == list ]]; then
   out=$(list_archives)
   [[ -n "$out" ]] || { log "no archives found under s3://$BUCKET/$PREFIX"; exit 0; }
-  printf '%-26s %12s  %-13s %s\n' "UPLOADED" "SIZE (MB)" "CLASS" "KEY"
-  while IFS=$'\t' read -r lm size class key; do
-    printf '%-26s %12s  %-13s %s\n' "$lm" "$(( size / 1048576 ))" "$class" "$key"
+  printf '%-26s %12s  %-13s %-11s %s\n' "UPLOADED" "SIZE (MB)" "CLASS" "STATE" "KEY"
+  while IFS=$'\t' read -r lm size class key state; do
+    printf '%-26s %12s  %-13s %-11s %s\n' "$lm" "$(( size / 1048576 ))" "$class" "$state" "$key"
   done <<< "$out"
+  if grep -q $'\tincomplete$' <<< "$out"; then
+    log "'incomplete' = no manifest: that run failed after uploading (see its journal). --latest skips these."
+  fi
   exit 0
 fi
 
 # --------------------------------------------------------------- choose key --
 if (( LATEST )); then
   [[ -z "$KEY" ]] || { echo "use either --latest or --key, not both" >&2; exit 2; }
-  KEY=$(list_archives | tail -n 1 | cut -f4)
-  [[ -n "$KEY" ]] || die "no archives found under s3://$BUCKET/$PREFIX"
+  KEY=$(list_archives | awk -F'\t' '$5 == "complete"' | tail -n 1 | cut -f4)
+  [[ -n "$KEY" ]] || die "no complete archives (with a manifest) found under s3://$BUCKET/$PREFIX"
 fi
 [[ -n "$KEY" ]] || { echo "--latest or --key is required" >&2; exit 2; }
 [[ -n "$IDENTITY" && -r "$IDENTITY" ]] || { echo "--identity must be a readable age key file" >&2; exit 2; }
@@ -184,10 +196,17 @@ log "downloading $(( SIZE / 1048576 )) MB to $WORK"
 aws s3 cp "s3://$BUCKET/$KEY" "$file" --only-show-errors --no-progress
 
 # ------------------------------------------------------------------- verify --
+# Streamed archives carry no checksum in their metadata (it isn't known until
+# the upload ends): the manifest has it, and the file count.
 if [[ -z "$EXPECTED_SHA" || "$EXPECTED_SHA" == None ]]; then
   manifest_key="${KEY%.tar.zst.age}.manifest.json"
-  log "no checksum in object metadata; reading $manifest_key"
-  EXPECTED_SHA=$(aws s3 cp "s3://$BUCKET/$manifest_key" - | sed -n 's/.*"archive_sha256": *"\([0-9a-f]*\)".*/\1/p')
+  log "reading checksum from $manifest_key"
+  manifest_json=$(aws s3 cp "s3://$BUCKET/$manifest_key" - 2>/dev/null) \
+    || die "no manifest for this archive: the backup run that made it did not finish its checks. Pick another (s3-restore.sh list)."
+  EXPECTED_SHA=$(sed -n 's/.*"archive_sha256": *"\([0-9a-f]*\)".*/\1/p' <<< "$manifest_json")
+  if [[ ! "$EXPECTED_FILES" =~ ^[0-9]+$ ]]; then
+    EXPECTED_FILES=$(sed -n 's/.*"file_count": *\([0-9]*\).*/\1/p' <<< "$manifest_json")
+  fi
 fi
 [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]] || die "could not find the expected SHA-256 for this archive"
 actual_sha=$(sha256_of "$file")

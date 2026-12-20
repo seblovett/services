@@ -1,0 +1,18 @@
+[Unit]
+Description=Mark an s3-backup run cut short by a reboot as failed
+# If the server was rebooted or power-cycled mid-backup, nothing else gets to
+# record it: status.json would say "Running" forever. Runs once at boot,
+# before any (catch-up) backup can start.
+Before=s3-backup.service
+
+[Service]
+Type=oneshot
+ExecStart=/root/services/s3-backup/s3-backup.sh --config /etc/s3-backup/backup.conf --mark-interrupted boot
+ProtectSystem=strict
+StateDirectory=s3-backup
+StateDirectoryMode=0755
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

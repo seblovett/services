@@ -7,11 +7,31 @@ RequiresMountsFor=/mnt/vol_share_seblo
 
 [Service]
 Type=oneshot
-# Adjust if the services repo lives elsewhere.
+# Adjust both paths if the services repo lives elsewhere.
 ExecStart=/root/services/s3-backup/s3-backup.sh --config /etc/s3-backup/backup.conf
-Nice=10
-IOSchedulingClass=idle
+# Runs however the backup ended, even if it was killed (out of memory,
+# timeout, stopped) and couldn't report it: marks a still-"running" status as
+# failed so Homepage shows it.
+ExecStopPost=/root/services/s3-backup/s3-backup.sh --config /etc/s3-backup/backup.conf --mark-interrupted
 TimeoutStartSec=6h
+# Pipelines must stop when a later stage dies, as they do in a shell.
+IgnoreSIGPIPE=no
+
+# --- Be a good neighbour to the containers -------------------------------
+# Memory: the backup and everything it reads into the page cache are capped,
+# so it can't push the containers' memory out and stall the server. At
+# MemoryHigh the kernel reclaims the backup's own cache and slows it down;
+# MemoryMax is a hard stop (the run is killed and shows as FAILED). The
+# pipeline itself needs about 250 MB. Override with `systemctl edit s3-backup`.
+MemoryHigh=400M
+MemoryMax=600M
+# CPU and disk: take what's spare, not what the containers need. The read
+# limit keeps the shared data volume responsive (5 GB takes ~3 minutes).
+Nice=19
+CPUWeight=10
+IOSchedulingClass=idle
+IOWeight=10
+IOReadBandwidthMax=/mnt/vol_share_seblo 30M
 
 # Hardening: read everything, write only to /var/lib/s3-backup (created by
 # systemd; holds work/, status/ and the last-success state).
