@@ -543,7 +543,14 @@ For rebuilding from scratch (e.g. on a new droplet).
 
 1. **Droplet:** install Docker with the Compose plugin. Set the firewall
    (DigitalOcean Cloud Firewall preferred) to allow inbound **22/tcp** and
-   **51820/udp** only.
+   **51820/udp** only. Add a **2 GB swap file**: DigitalOcean droplets have
+   none, and without it the weekly backup can starve the containers of
+   memory (see [Troubleshooting](#sites-stall-during-the-backup-kswapd-busy)).
+   Check there's room first with `df -h /`:
+   ```bash
+   sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+   echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab   # keep it after reboots
+   ```
 2. **Cloudflare:** create the DNS records above and an API token from the
    *Edit zone DNS* template, scoped to the domain.
 3. **Config:** copy this folder to the droplet, then:
@@ -792,6 +799,36 @@ Usually a container IP collision on the `proxy` network.
    ```
 5. Last resort: `docker compose down --remove-orphans`,
    `sudo systemctl restart docker`, `docker compose up -d`.
+
+### Sites stall during the backup (kswapd busy)
+
+**Symptom:** while `s3-backup` runs, Homepage and other sites stop
+responding (SSH may still work), and `top` shows `kswapd0` using a lot of
+CPU.
+
+**Cause:** the whole droplet is short of RAM. kswapd is the kernel thread
+that frees memory. With no swap it can only drop file cache, which
+includes the containers' own program code, and they need it straight back,
+so it spins and the containers stall. The backup's own memory is capped
+(`MemoryHigh`/`MemoryMax` in `s3-backup.service`), but a cap can't create
+spare RAM: the containers plus the backup's ~250 MB are more than the
+droplet has.
+
+**Fix:** add the swap file from [First-time setup](#first-time-setup)
+step 1, so the containers' idle memory can go to disk. Check with
+`swapon --show`. To confirm it helps, start a backup
+(`sudo systemctl start s3-backup`) and watch `vmstat 5`:
+
+- `so` (swap-out) has a burst at the start, then settles near zero, and
+  kswapd drops out of `top`: fine.
+- `si` and `so` both stay high for the whole run: the droplet doesn't have
+  enough RAM for its normal load. Either resize the droplet, or lower the
+  backup's limits (`sudo systemctl edit s3-backup`, see
+  [s3-backup/README.md](s3-backup/README.md#resource-use)).
+
+Before swap was added, the old backup (which also wrote the whole archive
+to disk) froze the droplet completely: no HTTP, no SSH, no DigitalOcean
+metrics.
 
 ### A subdomain doesn't load
 

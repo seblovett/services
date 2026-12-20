@@ -92,10 +92,14 @@ MemoryHigh=300M
 MemoryMax=500M
 ```
 
-Check the droplet's headroom with `free -h`. If `available` is under
-~400 MB with everything running, that's tight for the backup and for the
-containers generally: adding a swap file (free, uses disk) or more RAM
-helps both.
+**The droplet needs a swap file.** The limits stop the backup taking more
+than its share, but they can't create spare RAM. Without swap, a droplet
+already near full ends up with `kswapd0` busy and the containers stalled
+while the backup runs (SSH keeps working). A 2 GB swap file fixed this here;
+setup and checks are in the main README:
+[First-time setup](../README.md#first-time-setup) step 1 and
+[Sites stall during the backup](../README.md#sites-stall-during-the-backup-kswapd-busy).
+Check the headroom with `free -h` while a backup runs.
 
 ## Storage class: S3 vs Glacier
 
